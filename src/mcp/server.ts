@@ -18,10 +18,11 @@ import {
 import { HandsScriptRunner, formatScriptResultCompact } from "../engine/script.js";
 import { SnapshotStore } from "../engine/snapshot.js";
 import { SafetyPolicyEngine, loadSafetyConfig } from "../safety/policy.js";
+import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.5.1";
+export const SERVER_VERSION = "0.6.0";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {
@@ -295,16 +296,24 @@ const TOOL_DEFINITIONS: ToolDef[] = [
 export class HandsMcpServer {
   private readonly snapshots = new SnapshotStore();
   private readonly safety: SafetyPolicyEngine;
+  private readonly telemetry: TelemetryStore;
   private readonly engine: HandsEngine;
   private readonly scriptRunner: HandsScriptRunner;
 
   constructor(
     private readonly driver: IDriverClient,
-    safety?: SafetyPolicyEngine
+    safety?: SafetyPolicyEngine,
+    telemetry?: TelemetryStore
   ) {
     this.safety = safety ?? new SafetyPolicyEngine(loadSafetyConfig());
-    this.engine = new HandsEngine(this.driver, this.snapshots, this.safety);
-    this.scriptRunner = new HandsScriptRunner(this.driver, this.engine, this.safety);
+    this.telemetry = telemetry ?? new TelemetryStore();
+    this.engine = new HandsEngine(this.driver, this.snapshots, this.safety, this.telemetry);
+    this.scriptRunner = new HandsScriptRunner(
+      this.driver,
+      this.engine,
+      this.safety,
+      this.telemetry
+    );
   }
 
   public async handleRequest(req: JsonRpcRequest): Promise<unknown> {
@@ -357,12 +366,14 @@ export class HandsMcpServer {
         case "hands_status": {
           if (args.reset_emergency_stop) {
             await this.driver.call("reset_stop");
+            this.telemetry.setEmergencyStop(false, "Reset via hands_status");
           }
           const h = await this.driver.call<DriverHealth>("health");
+          this.telemetry.updateDriverInfo(h);
           const summary = [
             `driver: ${h.driver} v${h.version} (${h.os}/${h.arch} ${h.os_version})`,
             `permissions: accessibility=${h.permissions.accessibility} screen_recording=${h.permissions.screen_recording}`,
-            `emergency_stopped: ${h.emergency_stopped}`,
+            `emergency_stopped: ${h.emergency_stopped || this.telemetry.isEmergencyStopRequested()}`,
             `capabilities: ${h.capabilities.join(", ")}`,
           ].join("\n");
           return this.textResult(summary);
@@ -384,12 +395,22 @@ export class HandsMcpServer {
         }
 
         case "hands_focus_app": {
+          const start = Date.now();
           this.safety.assertAppAllowed(args.app as string | undefined);
           const res = await this.driver.call<FocusAppResult>("focus_app", {
             app: args.app,
             pid: args.pid,
             window_id: args.window_id,
             launch: args.launch ?? true,
+          });
+          this.telemetry.recordEvent({
+            tool: "hands_focus_app",
+            mode: "foreground",
+            app: res.app ?? (args.app as string | undefined),
+            window_id: res.window_id,
+            summary: `Focused ${res.app ?? String(args.app ?? "window")}${res.unminimized ? " (un-minimized)" : ""}`,
+            duration_ms: Date.now() - start,
+            ok: true,
           });
           return this.textResult(JSON.stringify(res));
         }
@@ -606,6 +627,20 @@ export class HandsMcpServer {
               code: "internal_error",
               message: err instanceof Error ? err.message : String(err),
             };
+      if (
+        payload.code === "policy_blocked" ||
+        payload.code === "secure_field_refused" ||
+        payload.code === "emergency_stop"
+      ) {
+        this.telemetry.recordEvent({
+          tool: name,
+          mode: payload.code === "emergency_stop" ? "system" : "blocked",
+          app: typeof args.app === "string" ? args.app : undefined,
+          summary: `${payload.code}: ${payload.message.slice(0, 140)}`,
+          ok: false,
+          error_code: payload.code,
+        });
+      }
       return {
         content: [{ type: "text", text: JSON.stringify({ error: payload }) }],
         isError: true,

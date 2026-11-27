@@ -40,4 +40,7 @@ Use the `antigravity-hands_cua` MCP tools to inspect and operate desktop apps re
 4. **Safety & Interrupts**:
    - **`policy_blocked`**: Ask the user before setting `allow_destructive: true` on Send/Delete/Pay actions.
    - **`secure_field_refused`**: Ask the user to type passwords/2FA manually.
-   - **`emergency_stop`**: Halt immediately when the user presses `Esc` or moves the mouse away.
+   - **`emergency_stop`**: Halt immediately when the user presses `Esc`, moves the mouse away, or clicks Stop in the Live Console.
+5. **Antigravity Desktop App Live Console Sidecar**:
+   - When operating desktop apps from **Antigravity Desktop App**, you can include this one-click sidecar link in your reply so the user can open the real-time viewport, Set-of-Marks inspector, action timeline, and one-click Emergency Stop panel:
+     `[Hands Live Console](sidecar://antigravity-hands/hands_console/ui.html)`

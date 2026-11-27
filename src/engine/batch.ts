@@ -17,6 +17,7 @@ import {
   type StoredSnapshot,
 } from "../types.js";
 import { SafetyPolicyEngine } from "../safety/policy.js";
+import { TelemetryStore } from "../sidecar/telemetry.js";
 import { SnapshotStore } from "./snapshot.js";
 
 function sleep(ms: number): Promise<void> {
@@ -116,8 +117,19 @@ export class HandsEngine {
   constructor(
     private readonly driver: IDriverClient,
     private readonly snapshots: SnapshotStore,
-    private readonly safety: SafetyPolicyEngine
+    private readonly safety: SafetyPolicyEngine,
+    private readonly telemetry: TelemetryStore = new TelemetryStore()
   ) {}
+
+  private assertNotStopped(): void {
+    if (this.telemetry.isEmergencyStopRequested()) {
+      throw new HandsError({
+        code: "emergency_stop",
+        message: "Emergency stop engaged from Hands Live Console. Resume before continuing.",
+        retryable: false,
+      });
+    }
+  }
 
   public async takeSnapshot(params: {
     app?: string;
@@ -151,6 +163,7 @@ export class HandsEngine {
     max_nodes?: number;
     languages?: string[];
   }): Promise<ObserveResult> {
+    const start = Date.now();
     this.safety.assertAppAllowed(params.app);
     const mode: ObserveMode =
       params.mode ?? (params.include_ocr ? "both" : "auto");
@@ -188,6 +201,16 @@ export class HandsEngine {
 
     if (!needsOcr && axRaw) {
       const saved = this.snapshots.save(axRaw);
+      this.telemetry.recordEvent({
+        tool: "hands_observe",
+        mode: "observe",
+        app: saved.app,
+        window_title: saved.window_title,
+        window_id: saved.window_id,
+        summary: `ax (${axCount} nodes)`,
+        duration_ms: Date.now() - start,
+        ok: true,
+      });
       return {
         snapshot_id: saved.snapshot_id,
         strategy: "ax",
@@ -233,9 +256,21 @@ export class HandsEngine {
       : this.snapshots.save(base);
     const ocrCount = Math.max(0, merged.nodes.length - axCount);
 
+    const strategy = axRaw && ocrCount > 0 ? "ax+ocr" : axRaw ? "ax" : "ocr";
+    this.telemetry.recordEvent({
+      tool: "hands_observe",
+      mode: "observe",
+      app: merged.app,
+      window_title: merged.window_title,
+      window_id: merged.window_id,
+      summary: `${strategy} (ax=${axCount}, ocr=${ocrCount})`,
+      duration_ms: Date.now() - start,
+      ok: true,
+    });
+
     return {
       snapshot_id: merged.snapshot_id,
-      strategy: axRaw && ocrCount > 0 ? "ax+ocr" : axRaw ? "ax" : "ocr",
+      strategy,
       app: merged.app,
       window_id: merged.window_id,
       window_title: merged.window_title,
@@ -255,6 +290,7 @@ export class HandsEngine {
     annotate?: boolean;
     languages?: string[];
   }): Promise<{ shot: ScreenshotResult; snapshot_id?: string }> {
+    const start = Date.now();
     this.safety.assertAppAllowed(params.app);
     const shot = await this.driver.call<ScreenshotResult>("screenshot", {
       app: params.app,
@@ -276,6 +312,30 @@ export class HandsEngine {
       snapshotId = saved.snapshot_id;
     }
 
+    const appName = shot.app ?? params.app ?? "Desktop";
+    this.telemetry.recordFrame(
+      {
+        app: appName,
+        window_title: appName,
+        mime_type: shot.mime_type,
+        width: shot.width,
+        height: shot.height,
+        logical_bounds: shot.logical_bounds,
+        annotated: Boolean(params.annotate),
+        marks_count: shot.marks?.length ?? 0,
+      },
+      shot.data_base64
+    );
+    this.telemetry.recordEvent({
+      tool: "hands_screenshot",
+      mode: "observe",
+      app: appName,
+      window_id: shot.window_id ?? params.window_id,
+      summary: `${shot.width}x${shot.height}${params.annotate ? ` · SoM ${shot.marks?.length ?? 0} marks` : ""}`,
+      duration_ms: Date.now() - start,
+      ok: true,
+    });
+
     return { shot, snapshot_id: snapshotId };
   }
 
@@ -295,6 +355,8 @@ export class HandsEngine {
     allow_destructive?: boolean;
     restore_cursor?: boolean;
   }): Promise<{ method: string; x?: number; y?: number; ref?: string; matched_text?: string }> {
+    this.assertNotStopped();
+    const start = Date.now();
     const button = params.button ?? "left";
     const clickCount = params.click_count ?? 1;
     const preferBg = params.prefer_background ?? true;
@@ -334,6 +396,16 @@ export class HandsEngine {
         button,
         click_count: clickCount,
         restore_cursor: params.restore_cursor ?? false,
+      });
+      this.telemetry.recordEvent({
+        tool: clickCount === 2 ? "hands_double_click" : "hands_click",
+        mode: "foreground",
+        app: params.app,
+        window_id: params.window_id,
+        summary: `ocr "${hit.text.slice(0, 48)}" @(${Math.round(hit.center.x)},${Math.round(hit.center.y)})`,
+        duration_ms: Date.now() - start,
+        ok: true,
+        click_point: { x: hit.center.x, y: hit.center.y },
       });
       return {
         method: "ocr_click",
@@ -393,6 +465,16 @@ export class HandsEngine {
             path: resolvedNode.path,
             action: "press",
           });
+          this.telemetry.recordEvent({
+            tool: "hands_click",
+            mode: "background",
+            app: resolvedSnap.app,
+            window_title: resolvedSnap.window_title,
+            window_id: resolvedSnap.window_id,
+            summary: `BG AXPress ${resolvedNode.ref} (${resolvedNode.label || resolvedNode.role})`,
+            duration_ms: Date.now() - start,
+            ok: true,
+          });
           return { method: "background_ax_press", ref: resolvedNode.ref };
         } catch (err) {
           if (err instanceof HandsError && err.code === "emergency_stop") {
@@ -420,8 +502,20 @@ export class HandsEngine {
         click_count: clickCount,
         restore_cursor: params.restore_cursor ?? false,
       });
+      const method = resolvedNode.role === "OCRText" ? "som_ocr_click" : "synthetic_click";
+      this.telemetry.recordEvent({
+        tool: clickCount === 2 ? "hands_double_click" : "hands_click",
+        mode: "foreground",
+        app: resolvedSnap.app,
+        window_title: resolvedSnap.window_title,
+        window_id: resolvedSnap.window_id,
+        summary: `${method} ${resolvedNode.ref} (${resolvedNode.label || resolvedNode.role}) @(${pt.x},${pt.y})`,
+        duration_ms: Date.now() - start,
+        ok: true,
+        click_point: pt,
+      });
       return {
-        method: resolvedNode.role === "OCRText" ? "som_ocr_click" : "synthetic_click",
+        method,
         x: pt.x,
         y: pt.y,
         ref: resolvedNode.ref,
@@ -444,6 +538,15 @@ export class HandsEngine {
       click_count: clickCount,
       restore_cursor: params.restore_cursor ?? false,
     });
+    this.telemetry.recordEvent({
+      tool: clickCount === 2 ? "hands_double_click" : "hands_click",
+      mode: "foreground",
+      app: params.app,
+      summary: `click @(${params.x},${params.y})`,
+      duration_ms: Date.now() - start,
+      ok: true,
+      click_point: { x: params.x, y: params.y },
+    });
     return { method: "synthetic_click", x: params.x, y: params.y };
   }
 
@@ -459,6 +562,8 @@ export class HandsEngine {
     method?: "auto" | "clipboard" | "keystrokes";
     prefer_background?: boolean;
   }): Promise<{ method: string; length: number; ref?: string }> {
+    this.assertNotStopped();
+    const start = Date.now();
     const preferBg = params.prefer_background ?? true;
     let resolvedNode: AxNode | null = null;
     let resolvedSnap: StoredSnapshot | null = null;
@@ -507,6 +612,16 @@ export class HandsEngine {
             action: "set_value",
             value: params.text,
           });
+          this.telemetry.recordEvent({
+            tool: "hands_type_text",
+            mode: "background",
+            app: resolvedSnap.app,
+            window_title: resolvedSnap.window_title,
+            window_id: resolvedSnap.window_id,
+            summary: `BG AXSetValue ${resolvedNode.ref} (${params.text.length} chars)`,
+            duration_ms: Date.now() - start,
+            ok: true,
+          });
           return {
             method: "background_ax_set_value",
             length: params.text.length,
@@ -543,6 +658,15 @@ export class HandsEngine {
       clear_first: params.clear_first ?? false,
     });
 
+    this.telemetry.recordEvent({
+      tool: "hands_type_text",
+      mode: "foreground",
+      app: resolvedSnap?.app ?? params.app,
+      summary: `Typed ${params.text.length} chars (${params.method ?? "auto"})`,
+      duration_ms: Date.now() - start,
+      ok: true,
+    });
+
     return {
       method: params.method ?? "auto",
       length: params.text.length,
@@ -557,18 +681,28 @@ export class HandsEngine {
     repeat?: number;
     delay_ms?: number;
   }): Promise<unknown> {
+    this.assertNotStopped();
+    const start = Date.now();
     const repeat = params.repeat ?? 1;
     const delay_ms = params.delay_ms ?? 35;
     if (params.keys && params.keys.length > 0) {
-      if (params.keys.length === 1) {
-        return this.driver.call("press_key", {
-          key: params.keys[0],
-          modifiers: params.modifiers ?? [],
-          repeat,
-          delay_ms,
-        });
-      }
-      return this.driver.call("hotkey", { keys: params.keys, repeat, delay_ms });
+      const res =
+        params.keys.length === 1
+          ? await this.driver.call("press_key", {
+              key: params.keys[0],
+              modifiers: params.modifiers ?? [],
+              repeat,
+              delay_ms,
+            })
+          : await this.driver.call("hotkey", { keys: params.keys, repeat, delay_ms });
+      this.telemetry.recordEvent({
+        tool: "hands_key",
+        mode: "foreground",
+        summary: `${params.keys.join("+")}${repeat > 1 ? ` ×${repeat}` : ""}`,
+        duration_ms: Date.now() - start,
+        ok: true,
+      });
+      return res;
     }
     if (!params.key) {
       throw new HandsError({
@@ -576,12 +710,20 @@ export class HandsEngine {
         message: "Provide either `key` (single key) or `keys` (shortcut chord).",
       });
     }
-    return this.driver.call("press_key", {
+    const res = await this.driver.call("press_key", {
       key: params.key,
       modifiers: params.modifiers ?? [],
       repeat,
       delay_ms,
     });
+    this.telemetry.recordEvent({
+      tool: "hands_key",
+      mode: "foreground",
+      summary: `${params.key}${repeat > 1 ? ` ×${repeat}` : ""}`,
+      duration_ms: Date.now() - start,
+      ok: true,
+    });
+    return res;
   }
 
   public async waitFor(params: {
@@ -667,6 +809,7 @@ export class HandsEngine {
 
     if (params.reset_emergency_stop) {
       await this.driver.call("reset_stop").catch(() => undefined);
+      this.telemetry.setEmergencyStop(false, "Reset by hands_batch");
     }
 
     if (params.restore_focus || params.restore_cursor) {
@@ -677,6 +820,7 @@ export class HandsEngine {
 
     try {
       for (let i = 0; i < params.steps.length; i++) {
+        this.assertNotStopped();
         const step = params.steps[i]!;
         const stepStart = Date.now();
 
@@ -684,6 +828,11 @@ export class HandsEngine {
         if ("window_id" in step && step.window_id !== undefined) {
           activeWindowId = step.window_id;
         }
+        this.telemetry.setActive(
+          true,
+          `Batch ${i + 1}/${params.steps.length}: ${this.describeStep(step)}`,
+          activeApp
+        );
 
         if (showHud) {
           await this.driver
@@ -773,6 +922,7 @@ export class HandsEngine {
         final_observe: finalObserve,
       };
     } finally {
+      this.telemetry.setActive(false);
       if (showHud) {
         await this.driver.call("hud_hide").catch(() => undefined);
       }

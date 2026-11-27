@@ -1,0 +1,650 @@
+import fs from "node:fs";
+import http, { type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { StdioDriverClient } from "../driver/client.js";
+import { getPackageVersion } from "../driver/locator.js";
+import { signalLiveDrivers } from "../hooks/runner.js";
+import type {
+  DriverHealth,
+  FocusAppResult,
+  IDriverClient,
+  ListWindowsResult,
+  ScreenshotResult,
+} from "../types.js";
+import { TelemetryStore, type TelemetryState } from "./telemetry.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BIND_HOST = "127.0.0.1";
+const MAX_BODY_BYTES = 1024 * 1024;
+
+const FALLBACK_PRELOAD_JS = `/* Standalone Antigravity Hands sidecar preload stub */
+(function () {
+  window.addEventListener("message", function (event) {
+    if (event.data && event.data.type === "theme-change" && event.data.payload && event.data.payload.cssVariables) {
+      var vars = event.data.payload.cssVariables;
+      for (var k in vars) {
+        if (Object.prototype.hasOwnProperty.call(vars, k)) {
+          document.documentElement.style.setProperty(k, vars[k]);
+        }
+      }
+    }
+  });
+  var params = new URLSearchParams(window.location.search);
+  window.sidecar = window.sidecar || {
+    token: params.get("token"),
+    conversationId: params.get("conversationId"),
+  };
+})();
+`;
+
+function loadHostPreloadJs(): string {
+  const candidates: string[] = [];
+  const appDataDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim();
+  if (appDataDir) {
+    candidates.push(path.join(appDataDir, "lib", "node_modules", "sidecar_sdk", "preload.js"));
+  }
+  candidates.push(
+    path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "preload.js"),
+    path.join(os.homedir(), ".gemini", "antigravity-cli", "lib", "node_modules", "sidecar_sdk", "preload.js")
+  );
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const content = fs.readFileSync(candidate, "utf8");
+        if (content.trim()) return content;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return FALLBACK_PRELOAD_JS;
+}
+
+function loadUiHtml(): string {
+  const candidates = [
+    path.join(__dirname, "ui.html"),
+    path.resolve(__dirname, "..", "..", "src", "sidecar", "ui.html"),
+    path.resolve(__dirname, "..", "..", "dist", "sidecar", "ui.html"),
+    path.resolve(__dirname, "..", "..", "..", "src", "sidecar", "ui.html"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) {
+        return fs.readFileSync(candidate, "utf8");
+      }
+    } catch {
+      // continue
+    }
+  }
+  return "<!doctype html><html><body><h1>Antigravity Hands Console UI missing</h1></body></html>";
+}
+
+function injectTokenIntoHtml(html: string, token: string, conversationId: string): string {
+  if (!token) return html;
+  const suffix =
+    `token=${encodeURIComponent(token)}` +
+    (conversationId ? `&conversationId=${encodeURIComponent(conversationId)}` : "");
+  return html.replace(/\b(href|src)=(["'])(\/[^"'\s>]*)\2/g, (match, attr, quote, urlPath) => {
+    if (String(urlPath).startsWith("//")) return match;
+    const [base, hash] = String(urlPath).split("#");
+    const sep = base!.includes("?") ? "&" : "?";
+    return `${attr}=${quote}${base}${sep}${suffix}${hash ? `#${hash}` : ""}${quote}`;
+  });
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error("Payload too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        resolve(typeof parsed === "object" && parsed !== null ? parsed : {});
+      } catch {
+        reject(new Error("Invalid JSON body"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+export interface HandsSidecarOptions {
+  port?: number;
+  token?: string;
+  telemetry?: TelemetryStore;
+  driverFactory?: () => IDriverClient;
+  writeServerInfo?: boolean;
+}
+
+export class HandsSidecarServer {
+  private readonly portRequested: number;
+  private readonly token: string | undefined;
+  private readonly telemetry: TelemetryStore;
+  private readonly driverFactory: () => IDriverClient;
+  private readonly writeServerInfo: boolean;
+  private readonly sseClients = new Set<ServerResponse>();
+  private readonly preloadJs: string;
+  private readonly uiHtml: string;
+
+  private server: Server | null = null;
+  private boundPort = 0;
+  private driver: IDriverClient | null = null;
+  private watcher: fs.FSWatcher | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private lastBroadcastKey = "";
+  private serverInfoPath: string | null = null;
+
+  constructor(options?: HandsSidecarOptions) {
+    const envPort = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT
+      ? Number.parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10)
+      : NaN;
+    this.portRequested =
+      options?.port ?? (Number.isFinite(envPort) ? envPort : 48120);
+    this.token =
+      options?.token ??
+      process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ??
+      process.env.ANTIGRAVITY_SIDECAR_AUTH_TOKEN ??
+      process.env.ANTIGRAVITY_SIDECAR_WEB_TOKEN;
+    this.telemetry = options?.telemetry ?? new TelemetryStore();
+    this.driverFactory = options?.driverFactory ?? (() => new StdioDriverClient());
+    this.writeServerInfo = options?.writeServerInfo ?? !process.env.NODE_TEST_CONTEXT;
+    this.preloadJs = loadHostPreloadJs();
+    this.uiHtml = loadUiHtml();
+  }
+
+  public getPort(): number {
+    return this.boundPort;
+  }
+
+  public async start(): Promise<{ host: string; port: number; url: string }> {
+    if (this.server) {
+      return {
+        host: BIND_HOST,
+        port: this.boundPort,
+        url: `http://${BIND_HOST}:${this.boundPort}`,
+      };
+    }
+
+    const server = http.createServer((req, res) => {
+      void this.handleRequest(req, res).catch((err) => {
+        if (!res.headersSent) {
+          this.sendJson(
+            res,
+            { error: err instanceof Error ? err.message : String(err) },
+            500
+          );
+        }
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.portRequested, BIND_HOST, () => {
+        server.off("error", reject);
+        const addr = server.address();
+        this.boundPort =
+          addr && typeof addr === "object" ? addr.port : this.portRequested;
+        this.server = server;
+        resolve();
+      });
+    });
+
+    this.startWatchingTelemetry();
+
+    if (this.writeServerInfo) {
+      try {
+        const infoDir = path.join(os.homedir(), ".gemini", "antigravity-hands");
+        fs.mkdirSync(infoDir, { recursive: true });
+        this.serverInfoPath = path.join(infoDir, "sidecar_info.json");
+        fs.writeFileSync(
+          this.serverInfoPath,
+          JSON.stringify(
+            {
+              name: "hands_console",
+              host: BIND_HOST,
+              port: this.boundPort,
+              url: `http://${BIND_HOST}:${this.boundPort}`,
+              pid: process.pid,
+              started_at: new Date().toISOString(),
+            },
+            null,
+            2
+          ),
+          { mode: 0o600 }
+        );
+      } catch {
+        // non-fatal
+      }
+    }
+
+    return {
+      host: BIND_HOST,
+      port: this.boundPort,
+      url: `http://${BIND_HOST}:${this.boundPort}`,
+    };
+  }
+
+  public async stop(): Promise<void> {
+    if (this.watcher) {
+      try {
+        this.watcher.close();
+      } catch {
+        // ignore
+      }
+      this.watcher = null;
+    }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.pingTimer) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    for (const res of this.sseClients) {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.sseClients.clear();
+
+    if (this.driver) {
+      const drv = this.driver;
+      this.driver = null;
+      await drv.close().catch(() => undefined);
+    }
+
+    if (this.serverInfoPath) {
+      try {
+        fs.rmSync(this.serverInfoPath, { force: true });
+      } catch {
+        // ignore
+      }
+      this.serverInfoPath = null;
+    }
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      srv.closeAllConnections?.();
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  }
+
+  private getDriver(): IDriverClient {
+    if (!this.driver) {
+      this.driver = this.driverFactory();
+    }
+    return this.driver;
+  }
+
+  private validateToken(req: IncomingMessage, url: URL): boolean {
+    if (!this.token) return true;
+    const headerVal = req.headers["x-sidecar-token"];
+    const provided =
+      (typeof headerVal === "string" ? headerVal.trim() : "") ||
+      url.searchParams.get("token")?.trim() ||
+      "";
+    return provided === this.token;
+  }
+
+  private sendJson(res: ServerResponse, payload: unknown, status = 200): void {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+    });
+    res.end(JSON.stringify(payload));
+  }
+
+  private formatStatePayload(state: TelemetryState) {
+    return {
+      server_version: getPackageVersion(),
+      state,
+    };
+  }
+
+  private startWatchingTelemetry(): void {
+    const checkAndBroadcast = () => {
+      if (this.sseClients.size === 0) return;
+      const state = this.telemetry.readState();
+      const key = `${state.version}:${state.updated_at}:${state.latest_frame?.id ?? ""}`;
+      if (key === this.lastBroadcastKey) return;
+      this.lastBroadcastKey = key;
+      const msg = `data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`;
+      for (const client of this.sseClients) {
+        if (client.writableEnded || client.destroyed) {
+          this.sseClients.delete(client);
+          continue;
+        }
+        try {
+          client.write(msg);
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+    };
+
+    try {
+      fs.mkdirSync(this.telemetry.dir, { recursive: true });
+      this.watcher = fs.watch(this.telemetry.dir, () => checkAndBroadcast());
+      this.watcher.unref?.();
+      this.watcher.on("error", () => {
+        // Polling fallback remains active
+      });
+    } catch {
+      // Polling fallback remains active
+    }
+
+    this.pollTimer = setInterval(checkAndBroadcast, 350);
+    this.pollTimer.unref?.();
+
+    this.pingTimer = setInterval(() => {
+      for (const client of this.sseClients) {
+        if (client.writableEnded || client.destroyed) {
+          this.sseClients.delete(client);
+          continue;
+        }
+        try {
+          client.write(": ping\n\n");
+        } catch {
+          this.sseClients.delete(client);
+        }
+      }
+    }, 15_000);
+    this.pingTimer.unref?.();
+  }
+
+  private broadcastNow(state: TelemetryState): void {
+    this.lastBroadcastKey = `${state.version}:${state.updated_at}:${state.latest_frame?.id ?? ""}`;
+    if (this.sseClients.size === 0) return;
+    const msg = `data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`;
+    for (const client of this.sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        this.sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(msg);
+      } catch {
+        this.sseClients.delete(client);
+      }
+    }
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Sidecar-Token");
+
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const url = new URL(req.url ?? "/", `http://${BIND_HOST}:${this.boundPort || this.portRequested}`);
+    const pathname = url.pathname || "/";
+
+    // Static pages (GET)
+    if (method === "GET" && (pathname === "/" || pathname === "/ui.html")) {
+      const headerToken =
+        typeof req.headers["x-sidecar-token"] === "string"
+          ? req.headers["x-sidecar-token"].trim()
+          : "";
+      const token = url.searchParams.get("token")?.trim() || headerToken;
+      const convId = url.searchParams.get("conversationId")?.trim() || "";
+      const html = token ? injectTokenIntoHtml(this.uiHtml, token, convId) : this.uiHtml;
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/preload.js") {
+      res.writeHead(200, {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(this.preloadJs);
+      return;
+    }
+
+    // Mutating requests require sidecar auth token when configured
+    if (method !== "GET" && !this.validateToken(req, url)) {
+      this.sendJson(res, { error: "unauthorized" }, 401);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/state") {
+      this.sendJson(res, this.formatStatePayload(this.telemetry.readState()));
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/events") {
+      res.socket?.setNoDelay?.(true);
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      });
+      const state = this.telemetry.readState();
+      res.write(`data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`);
+      this.sseClients.add(res);
+      const cleanup = () => {
+        this.sseClients.delete(res);
+      };
+      req.once("close", cleanup);
+      res.once("close", cleanup);
+      res.once("error", cleanup);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/frame") {
+      const frame = this.telemetry.readFrame();
+      if (!frame) {
+        this.sendJson(res, { error: "No frame captured yet" }, 404);
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": frame.mimeType,
+        "Cache-Control": "no-store",
+        "Content-Length": frame.buffer.length,
+      });
+      res.end(frame.buffer);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/health") {
+      try {
+        const health = await this.getDriver().call<DriverHealth>("health");
+        this.telemetry.updateDriverInfo(health);
+        const state = this.telemetry.readState();
+        this.broadcastNow(state);
+        this.sendJson(res, { ok: true, health, state });
+      } catch (err) {
+        this.sendJson(
+          res,
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          503
+        );
+      }
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/windows") {
+      try {
+        const appFilter = url.searchParams.get("app") || undefined;
+        const result = await this.getDriver().call<ListWindowsResult>("list_windows", {
+          app: appFilter,
+          include_minimized: true,
+        });
+        this.sendJson(res, { ok: true, ...result });
+      } catch (err) {
+        this.sendJson(
+          res,
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          503
+        );
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/stop") {
+      const signaled = signalLiveDrivers();
+      if (this.driver) {
+        await this.driver.call("release_keys").catch(() => undefined);
+      }
+      const state = this.telemetry.setEmergencyStop(
+        true,
+        `Emergency stop triggered from Live Console (${signaled} driver signaled)`
+      );
+      this.broadcastNow(state);
+      this.sendJson(res, { ok: true, signaled, state });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/reset") {
+      try {
+        await this.getDriver().call("reset_stop").catch(() => undefined);
+      } catch {
+        // ignore if driver not available
+      }
+      const state = this.telemetry.setEmergencyStop(false, "Resumed from Live Console");
+      this.broadcastNow(state);
+      this.sendJson(res, { ok: true, state });
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/capture") {
+      const body = await readJsonBody(req);
+      const start = Date.now();
+      const annotate = Boolean(body.annotate);
+      const app = typeof body.app === "string" && body.app.trim() ? body.app.trim() : undefined;
+      const windowId =
+        typeof body.window_id === "number" ? body.window_id : undefined;
+
+      try {
+        const shot = await this.getDriver().call<ScreenshotResult>("screenshot", {
+          app,
+          window_id: windowId,
+          annotate,
+          format: "jpeg",
+          max_width: 1280,
+          languages: ["zh-Hans", "zh-Hant", "en-US"],
+        });
+
+        const frame = this.telemetry.recordFrame(
+          {
+            app: shot.app ?? app ?? "Desktop",
+            window_title: shot.app ?? app ?? "Desktop",
+            mime_type: shot.mime_type,
+            width: shot.width,
+            height: shot.height,
+            logical_bounds: shot.logical_bounds,
+            annotated: annotate,
+            marks_count: shot.marks?.length ?? 0,
+          },
+          shot.data_base64
+        );
+
+        const state = this.telemetry.recordEvent({
+          tool: annotate ? "console_capture_som" : "console_capture",
+          mode: "observe",
+          app: shot.app ?? app ?? "Desktop",
+          summary: `${shot.width}x${shot.height}${annotate ? ` · SoM ${shot.marks?.length ?? 0} marks` : ""}`,
+          duration_ms: Date.now() - start,
+          ok: true,
+        });
+        this.broadcastNow(state);
+        this.sendJson(res, { ok: true, frame, state });
+      } catch (err) {
+        this.sendJson(
+          res,
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500
+        );
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/focus") {
+      const body = await readJsonBody(req);
+      const start = Date.now();
+      try {
+        const result = await this.getDriver().call<FocusAppResult>("focus_app", {
+          app: typeof body.app === "string" ? body.app : undefined,
+          window_id: typeof body.window_id === "number" ? body.window_id : undefined,
+          pid: typeof body.pid === "number" ? body.pid : undefined,
+          launch: true,
+        });
+        const state = this.telemetry.recordEvent({
+          tool: "console_focus",
+          mode: "foreground",
+          app: result.app ?? (typeof body.app === "string" ? body.app : undefined),
+          window_id: result.window_id,
+          summary: `Focused ${result.app ?? "window"}${result.unminimized ? " (un-minimized)" : ""}`,
+          duration_ms: Date.now() - start,
+          ok: true,
+        });
+        this.broadcastNow(state);
+        this.sendJson(res, { ok: true, result, state });
+      } catch (err) {
+        this.sendJson(
+          res,
+          { ok: false, error: err instanceof Error ? err.message : String(err) },
+          500
+        );
+      }
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/clear") {
+      const state = this.telemetry.clearHistory();
+      this.broadcastNow(state);
+      this.sendJson(res, { ok: true, state });
+      return;
+    }
+
+    this.sendJson(res, { error: "Not found" }, 404);
+  }
+}
+
+export async function runSidecarCli(options?: { port?: number }): Promise<void> {
+  const sidecar = new HandsSidecarServer({ port: options?.port });
+  const info = await sidecar.start();
+  console.log(`[antigravity-hands sidecar] listening on ${info.url}`);
+
+  let stopping = false;
+  const shutdown = async () => {
+    if (stopping) return;
+    stopping = true;
+    await sidecar.stop();
+    process.exit(0);
+  };
+  process.once("SIGINT", () => void shutdown());
+  process.once("SIGTERM", () => void shutdown());
+  process.once("SIGHUP", () => void shutdown());
+}

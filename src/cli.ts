@@ -4,6 +4,7 @@ import { runHook } from "./hooks/runner.js";
 import { installPlugin, runDoctor, uninstallPlugin, type InstallScope } from "./installer/index.js";
 import { McpStdioTransport } from "./mcp/protocol.js";
 import { HandsMcpServer, SERVER_VERSION } from "./mcp/server.js";
+import { runSidecarCli } from "./sidecar/server.js";
 
 function printHelp(): void {
   console.log(`antigravity-hands v${SERVER_VERSION}
@@ -12,6 +13,7 @@ Cross-platform Computer Use plugin & MCP server for Google Antigravity (CLI, App
 
 Usage:
   antigravity-hands mcp                          Start MCP stdio server
+  antigravity-hands sidecar [--port <n>]         Start Antigravity.app Live Console sidecar
   antigravity-hands install [--workspace | --scope global|workspace] [--no-download]
                                                  Install as Antigravity plugin
   antigravity-hands uninstall [--workspace | --scope global|workspace]
@@ -72,6 +74,18 @@ async function main(): Promise<void> {
     process.on("SIGTERM", () => void shutdown(false));
     process.stdin.on("end", () => void shutdown(true));
     transport.start();
+    return;
+  }
+
+  if (cmd === "sidecar") {
+    const portIdx = args.indexOf("--port");
+    const portVal =
+      portIdx !== -1 && args[portIdx + 1]
+        ? Number.parseInt(args[portIdx + 1]!, 10)
+        : undefined;
+    await runSidecarCli({
+      port: Number.isFinite(portVal) ? portVal : undefined,
+    });
     return;
   }
 

@@ -104,6 +104,34 @@ export async function installPlugin(options: {
     "utf8"
   );
 
+  // Wire Antigravity Desktop App native sidecar (Hands Live Console) with resolved Node + runtime CLI path
+  const sidecarDir = path.join(targetDir, "sidecars", "hands_console");
+  fs.mkdirSync(sidecarDir, { recursive: true });
+  const sidecarConfig = {
+    command: nodeExec,
+    args: [cliEntry, "sidecar"],
+    restart_policy: "always",
+    display_name: "Hands Live Console",
+    description:
+      "Live Computer Use viewport, Set-of-Marks visual inspector, action timeline, window switcher, and one-click Emergency Stop for Antigravity Desktop App.",
+    has_web_ui: true,
+    ui_config: {
+      display_name: "Hands Live Console",
+      views: [
+        {
+          title: "Hands Live Console",
+          path: "/ui.html",
+          entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        },
+      ],
+    },
+  };
+  fs.writeFileSync(
+    path.join(sidecarDir, "sidecar.json"),
+    JSON.stringify(sidecarConfig, null, 2) + "\n",
+    "utf8"
+  );
+
   return {
     targetDir,
     cliEntry,
@@ -142,8 +170,10 @@ export async function runDoctor(): Promise<number> {
   console.log("Antigravity Hands — Doctor\n");
   console.log(`Node.js:          ${process.version} (${process.platform}/${process.arch})`);
   console.log(`Package root:     ${PACKAGE_ROOT}`);
+  const sidecarManifest = path.join(globalDir, "sidecars", "hands_console", "sidecar.json");
   console.log(`Global plugin:    ${fs.existsSync(globalDir) ? `installed (${globalDir})` : "not installed"}`);
   console.log(`Workspace plugin: ${fs.existsSync(workspaceDir) ? `installed (${workspaceDir})` : "not installed"}`);
+  console.log(`App Sidecar:      ${fs.existsSync(sidecarManifest) ? "Hands Live Console (enabled)" : "not installed"}`);
   console.log(
     `Native driver:    ${effectiveDriver ?? `MISSING (${driverLoc.binaryName})`}`
   );

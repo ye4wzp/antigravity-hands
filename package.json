@@ -1,12 +1,12 @@
 {
   "name": "antigravity-hands",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Cross-platform Computer Use plugin & MCP server for Google Antigravity (CLI, Desktop App, IDE) with accessibility-first control, Codex-style persistent JS sandbox, native OCR, lossless CJK input, HUD glow, and Esc emergency stop.",
   "author": "ye4wzp",
   "homepage": "https://github.com/ye4wzp/antigravity-hands#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ye4wzp/antigravity-hands.git"
+    "url": "git+https://github.com/ye4wzp/antigravity-hands.git"
   },
   "bugs": {
     "url": "https://github.com/ye4wzp/antigravity-hands/issues"
@@ -16,8 +16,8 @@
   "main": "./dist/cli.js",
   "types": "./dist/types.d.ts",
   "bin": {
-    "antigravity-hands": "./dist/cli.js",
-    "agy-hands": "./dist/cli.js"
+    "antigravity-hands": "dist/cli.js",
+    "agy-hands": "dist/cli.js"
   },
   "files": [
     "dist",
@@ -31,7 +31,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('fs');fs.mkdirSync('dist/sidecar',{recursive:true});fs.copyFileSync('src/sidecar/ui.html','dist/sidecar/ui.html');\"",
     "build:macos": "cd drivers/macos && swift build -c release && mkdir -p ../../bin && rm -f ../../bin/antigravity-hands-driver-macos && cp .build/release/antigravity-hands-driver-macos ../../bin/antigravity-hands-driver-macos && codesign --force --sign - ../../bin/antigravity-hands-driver-macos",
     "build:all": "npm run build && npm run build:macos",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/test/*.test.js",

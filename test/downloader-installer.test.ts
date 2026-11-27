@@ -51,6 +51,14 @@ describe("Prebuilt Driver Downloader & Self-Contained Installer", () => {
       assert.ok(fs.existsSync(path.join(res.targetDir, "plugin.json")));
       assert.ok(fs.existsSync(path.join(res.targetDir, "runtime", "dist", "cli.js")));
       assert.ok(fs.existsSync(path.join(res.targetDir, "runtime", "package.json")));
+      assert.ok(fs.existsSync(path.join(res.targetDir, "sidecars", "hands_console", "sidecar.json")));
+
+      const sidecarCfg = JSON.parse(
+        fs.readFileSync(path.join(res.targetDir, "sidecars", "hands_console", "sidecar.json"), "utf8")
+      ) as { args: string[]; has_web_ui: boolean };
+      assert.equal(sidecarCfg.has_web_ui, true);
+      assert.equal(sidecarCfg.args[0], path.join(res.targetDir, "runtime", "dist", "cli.js"));
+      assert.equal(sidecarCfg.args[1], "sidecar");
 
       const mcpCfg = JSON.parse(
         fs.readFileSync(path.join(res.targetDir, "mcp_config.json"), "utf8")

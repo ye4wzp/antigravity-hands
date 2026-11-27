@@ -12,6 +12,7 @@ import {
 } from "../types.js";
 import { HandsEngine } from "./batch.js";
 import { SafetyPolicyEngine } from "../safety/policy.js";
+import { TelemetryStore } from "../sidecar/telemetry.js";
 
 export interface ScriptRunOptions {
   code: string;
@@ -53,7 +54,8 @@ export class HandsScriptRunner {
   constructor(
     private readonly driver: IDriverClient,
     private readonly engine: HandsEngine,
-    private readonly safety: SafetyPolicyEngine
+    private readonly safety: SafetyPolicyEngine,
+    private readonly telemetry: TelemetryStore = new TelemetryStore()
   ) {}
 
   public resetState(): void {
@@ -81,6 +83,7 @@ export class HandsScriptRunner {
     }
     if (options.reset_emergency_stop) {
       await this.driver.call("reset_stop").catch(() => undefined);
+      this.telemetry.setEmergencyStop(false, "Reset by hands_script");
     }
 
     let savedFocus: FocusState | null = null;
@@ -95,7 +98,16 @@ export class HandsScriptRunner {
     let timedOut = false;
     let lastScreenshot: ScreenshotResult | undefined;
 
+    this.telemetry.setActive(true, "hands_script starting");
+
     const guardOp = async (label: string) => {
+      if (this.telemetry.isEmergencyStopRequested()) {
+        throw new HandsError({
+          code: "emergency_stop",
+          message: "Emergency stop engaged from Hands Live Console.",
+          retryable: false,
+        });
+      }
       if (timedOut) {
         throw new HandsError({
           code: "timeout",
@@ -111,6 +123,7 @@ export class HandsScriptRunner {
           retryable: false,
         });
       }
+      this.telemetry.setActive(true, `Script #${ops}: ${label}`);
       if (showHud) {
         await this.driver
           .call("hud_show", {
@@ -388,9 +401,18 @@ export class HandsScriptRunner {
       });
 
       const value = await Promise.race([execPromise, timeoutPromise]);
+      const durationMs = Date.now() - start;
+      this.telemetry.recordEvent({
+        tool: "hands_script",
+        mode: "script",
+        summary: `Completed ${ops} ops`,
+        duration_ms: durationMs,
+        ok: true,
+        increment_scripts: true,
+      });
       return {
         ok: true,
-        duration_ms: Date.now() - start,
+        duration_ms: durationMs,
         ops,
         value,
         logs,
@@ -404,9 +426,21 @@ export class HandsScriptRunner {
               code: "script_error",
               message: err instanceof Error ? err.message : String(err),
             };
+      const durationMs = Date.now() - start;
+      const isPolicy =
+        payload.code === "policy_blocked" || payload.code === "secure_field_refused";
+      this.telemetry.recordEvent({
+        tool: "hands_script",
+        mode: isPolicy ? "blocked" : payload.code === "emergency_stop" ? "system" : "script",
+        summary: `${payload.code}: ${payload.message.slice(0, 140)}`,
+        duration_ms: durationMs,
+        ok: false,
+        error_code: payload.code,
+        increment_scripts: true,
+      });
       return {
         ok: false,
-        duration_ms: Date.now() - start,
+        duration_ms: durationMs,
         ops,
         logs,
         screenshot: lastScreenshot,
@@ -414,6 +448,7 @@ export class HandsScriptRunner {
       };
     } finally {
       if (timeoutHandle) clearTimeout(timeoutHandle);
+      this.telemetry.setActive(false);
       if (showHud) {
         await this.driver.call("hud_hide").catch(() => undefined);
       }

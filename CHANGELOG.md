@@ -2,6 +2,12 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.6.0] - 2026-11-27
+- **Antigravity Desktop App Native Sidecar (`Hands Live Console`)**: Added native `sidecars/hands_console/sidecar.json` (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) and zero-dependency HTTP/SSE live console backend (`antigravity-hands sidecar`).
+- **Real-Time Telemetry & One-Click Emergency Stop**: Added atomic cross-process `TelemetryStore` streaming live screenshots, Set-of-Marks captures, click target reticles, action timeline (`BG AX` / `UI` / `SCRIPT` / `OBSERVE` / `BLOCKED`), KPI metrics, and instant one-click Emergency Stop that signals active drivers (`SIGUSR1`) and halts in-flight `hands_script` / `hands_batch` loops.
+- **Interactive Window Switcher & Diagnostics**: Inspect visible/minimized desktop windows, un-minimize/focus or capture SoM frames directly from the Aux Pane, and view real-time driver permissions & capabilities.
+- **npm Packaging Hygiene**: Normalized `bin` (`dist/cli.js`) and `repository.url` (`git+https://...`) fields for zero-warning npm publishing.
+
 ## [0.5.1] - 2026-11-27
 - **Zero-Compile `npx` Distribution**: `npx -y antigravity-hands install` now downloads the platform-matched prebuilt native driver from GitHub Releases, strictly verifies it against `SHA256SUMS.txt`, and ad-hoc signs it on macOS.
 - **Self-Contained Plugin Runtime**: Installer copies compiled runtime (`dist/`, `package.json`) and native binary (`bin/`) into `<pluginDir>/runtime/`, ensuring installed Antigravity plugins keep working permanently after ephemeral `npx` caches are cleaned.

@@ -1,0 +1,1245 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hands Live Console — Antigravity Hands</title>
+    <script src="/preload.js"></script>
+    <style>
+      :root {
+        --bg: var(--background, #0d1017);
+        --surface: var(--card, #141923);
+        --surface-2: var(--secondary, #1b2230);
+        --fg: var(--foreground, #e8edf5);
+        --fg-muted: var(--muted-foreground, #8e99ad);
+        --border: var(--border, rgba(148, 163, 184, 0.16));
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.14);
+        --emerald: #22c55e;
+        --emerald-soft: rgba(34, 197, 94, 0.14);
+        --amber: #f59e0b;
+        --amber-soft: rgba(245, 158, 11, 0.14);
+        --crimson: #ef4444;
+        --crimson-soft: rgba(239, 68, 68, 0.15);
+        --indigo: #818cf8;
+        --indigo-soft: rgba(129, 140, 248, 0.15);
+        --radius: 10px;
+        --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--fg);
+        font-family: var(--sans);
+        font-size: 12.5px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      .app {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        overflow: hidden;
+      }
+
+      /* Header */
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface);
+        flex-shrink: 0;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        min-width: 0;
+      }
+
+      .brand-icon {
+        width: 26px;
+        height: 26px;
+        border-radius: 7px;
+        background: linear-gradient(135deg, #0ea5e9, #6366f1);
+        display: grid;
+        place-items: center;
+        color: #fff;
+        flex-shrink: 0;
+        box-shadow: 0 2px 8px rgba(14, 165, 233, 0.28);
+      }
+
+      .brand-meta {
+        min-width: 0;
+      }
+
+      .brand-title {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+        font-size: 13px;
+        letter-spacing: -0.01em;
+        white-space: nowrap;
+      }
+
+      .ver-pill {
+        font-family: var(--mono);
+        font-size: 10px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        color: var(--fg-muted);
+      }
+
+      .status-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 2px;
+        font-size: 11px;
+        color: var(--fg-muted);
+      }
+
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        display: inline-block;
+        flex-shrink: 0;
+      }
+
+      .dot.ok {
+        background: var(--emerald);
+        box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+      }
+      .dot.warn {
+        background: var(--amber);
+      }
+      .dot.err {
+        background: var(--crimson);
+        box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.22);
+      }
+
+      .dot.pulse {
+        animation: pulse 1.8s infinite;
+      }
+
+      @keyframes pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.45;
+        }
+      }
+
+      .header-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
+      button {
+        font-family: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        border-radius: 7px;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--fg);
+        padding: 5px 10px;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+      }
+
+      button:hover:not(:disabled) {
+        border-color: rgba(148, 163, 184, 0.36);
+        filter: brightness(1.06);
+      }
+
+      button:active:not(:disabled) {
+        transform: scale(0.98);
+      }
+
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+
+      .btn-stop {
+        background: var(--crimson-soft);
+        border-color: rgba(239, 68, 68, 0.45);
+        color: #f87171;
+        font-weight: 600;
+      }
+
+      .btn-stop:hover:not(:disabled) {
+        background: rgba(239, 68, 68, 0.25);
+        border-color: rgba(239, 68, 68, 0.7);
+      }
+
+      .btn-resume {
+        background: var(--emerald-soft);
+        border-color: rgba(34, 197, 94, 0.45);
+        color: #4ade80;
+        font-weight: 600;
+      }
+
+      .btn-accent {
+        background: var(--accent-soft);
+        border-color: rgba(56, 189, 248, 0.38);
+        color: var(--accent);
+      }
+
+      /* Emergency banner */
+      .stop-banner {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 8px 14px;
+        background: var(--crimson-soft);
+        border-bottom: 1px solid rgba(239, 68, 68, 0.35);
+        color: #fca5a5;
+        font-size: 12px;
+        flex-shrink: 0;
+      }
+      .stop-banner.visible {
+        display: flex;
+      }
+
+      /* Main scrollable body */
+      .main {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px 14px 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      /* Live Viewport Card */
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        overflow: hidden;
+      }
+
+      .card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 11px;
+        border-bottom: 1px solid var(--border);
+        font-size: 11.5px;
+      }
+
+      .card-title {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+        min-width: 0;
+      }
+
+      .card-sub {
+        color: var(--fg-muted);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .viewport-stage {
+        position: relative;
+        width: 100%;
+        min-height: 175px;
+        max-height: 320px;
+        background: radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.08), transparent 60%), #080b10;
+        display: grid;
+        place-items: center;
+        overflow: hidden;
+      }
+
+      .viewport-img-wrap {
+        position: relative;
+        display: inline-block;
+        max-width: 100%;
+        max-height: 320px;
+        line-height: 0;
+      }
+
+      .viewport-img {
+        display: block;
+        max-width: 100%;
+        max-height: 320px;
+        object-fit: contain;
+      }
+
+      .click-reticle {
+        position: absolute;
+        width: 24px;
+        height: 24px;
+        margin-left: -12px;
+        margin-top: -12px;
+        border-radius: 50%;
+        border: 2px solid #38bdf8;
+        background: rgba(56, 189, 248, 0.22);
+        box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.2);
+        pointer-events: none;
+        animation: reticle 1.4s ease-out infinite;
+      }
+
+      @keyframes reticle {
+        0% {
+          transform: scale(0.8);
+          opacity: 1;
+        }
+        100% {
+          transform: scale(1.45);
+          opacity: 0.15;
+        }
+      }
+
+      .viewport-empty {
+        padding: 28px 18px;
+        text-align: center;
+        color: var(--fg-muted);
+      }
+
+      .viewport-empty p {
+        margin: 6px 0 0;
+        font-size: 11.5px;
+      }
+
+      .viewport-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 8px 11px;
+        border-top: 1px solid var(--border);
+        background: rgba(255, 255, 255, 0.015);
+      }
+
+      .toolbar-group {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      /* KPI strip */
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+      }
+
+      .kpi {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+      }
+
+      .kpi-label {
+        font-size: 10.5px;
+        color: var(--fg-muted);
+        white-space: nowrap;
+      }
+
+      .kpi-value {
+        margin-top: 2px;
+        font-family: var(--mono);
+        font-size: 16px;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+      }
+
+      /* Tabs */
+      .tabs-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 6px 8px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .tabs {
+        display: flex;
+        gap: 4px;
+      }
+
+      .tab {
+        background: transparent;
+        border-color: transparent;
+        color: var(--fg-muted);
+        padding: 4px 10px;
+        font-size: 11.5px;
+      }
+
+      .tab.active {
+        background: var(--surface-2);
+        border-color: var(--border);
+        color: var(--fg);
+      }
+
+      .tab-panel {
+        display: none;
+        padding: 8px;
+      }
+
+      .tab-panel.active {
+        display: block;
+      }
+
+      /* Timeline list */
+      .event-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        max-height: 340px;
+        overflow-y: auto;
+      }
+
+      .event-row {
+        display: grid;
+        grid-template-columns: auto 1fr auto;
+        align-items: start;
+        gap: 8px;
+        padding: 7px 9px;
+        border-radius: 7px;
+        background: var(--surface-2);
+        border: 1px solid transparent;
+      }
+
+      .event-row.err {
+        border-color: rgba(239, 68, 68, 0.3);
+      }
+
+      .badge {
+        font-family: var(--mono);
+        font-size: 9.5px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 5px;
+        text-transform: uppercase;
+        white-space: nowrap;
+      }
+
+      .badge.background {
+        background: var(--emerald-soft);
+        color: #4ade80;
+      }
+      .badge.foreground {
+        background: var(--accent-soft);
+        color: var(--accent);
+      }
+      .badge.observe {
+        background: rgba(45, 212, 191, 0.14);
+        color: #2dd4bf;
+      }
+      .badge.script {
+        background: var(--indigo-soft);
+        color: var(--indigo);
+      }
+      .badge.blocked {
+        background: var(--amber-soft);
+        color: #fbbf24;
+      }
+      .badge.system {
+        background: var(--crimson-soft);
+        color: #f87171;
+      }
+
+      .event-main {
+        min-width: 0;
+      }
+
+      .event-top {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      .event-tool {
+        font-family: var(--mono);
+        font-weight: 600;
+        font-size: 11px;
+      }
+
+      .event-app {
+        font-size: 11px;
+        color: var(--fg-muted);
+      }
+
+      .event-summary {
+        margin-top: 2px;
+        color: var(--fg-muted);
+        font-size: 11.5px;
+        word-break: break-word;
+      }
+
+      .event-meta {
+        font-family: var(--mono);
+        font-size: 10px;
+        color: var(--fg-muted);
+        text-align: right;
+        white-space: nowrap;
+      }
+
+      /* Windows tab */
+      .win-controls {
+        display: flex;
+        gap: 6px;
+        margin-bottom: 8px;
+      }
+
+      .input {
+        flex: 1;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 7px;
+        color: var(--fg);
+        padding: 5px 9px;
+        font-size: 11.5px;
+        font-family: inherit;
+        outline: none;
+      }
+
+      .input:focus {
+        border-color: var(--accent);
+      }
+
+      .win-group-label {
+        font-family: var(--mono);
+        font-size: 10px;
+        color: var(--fg-muted);
+        margin: 8px 2px 5px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+
+      .win-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 9px;
+        border-radius: 7px;
+        background: var(--surface-2);
+        margin-bottom: 5px;
+      }
+
+      .win-info {
+        min-width: 0;
+      }
+
+      .win-name {
+        font-weight: 600;
+        font-size: 11.5px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .win-title {
+        font-size: 11px;
+        color: var(--fg-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 240px;
+      }
+
+      .win-btns {
+        display: flex;
+        gap: 4px;
+        flex-shrink: 0;
+      }
+
+      .win-btns button {
+        padding: 3px 7px;
+        font-size: 10.5px;
+      }
+
+      /* Safety & System tab */
+      .diag-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 7px;
+        margin-bottom: 10px;
+      }
+
+      .diag-box {
+        background: var(--surface-2);
+        border-radius: 7px;
+        padding: 8px 10px;
+      }
+
+      .diag-k {
+        font-size: 10.5px;
+        color: var(--fg-muted);
+      }
+
+      .diag-v {
+        margin-top: 2px;
+        font-family: var(--mono);
+        font-size: 11.5px;
+        font-weight: 600;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .cap-list {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+        margin-top: 6px;
+      }
+
+      .cap-chip {
+        font-family: var(--mono);
+        font-size: 10px;
+        padding: 2px 6px;
+        border-radius: 5px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        color: var(--fg-muted);
+      }
+
+      .policy-list {
+        list-style: none;
+        padding: 0;
+        margin: 8px 0 0;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .policy-list li {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 11.5px;
+        color: var(--fg-muted);
+      }
+
+      .empty-hint {
+        padding: 20px 10px;
+        text-align: center;
+        color: var(--fg-muted);
+        font-size: 11.5px;
+      }
+
+      .toast {
+        position: fixed;
+        bottom: 12px;
+        right: 12px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        color: var(--fg);
+        padding: 7px 12px;
+        border-radius: 8px;
+        font-size: 11.5px;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+        opacity: 0;
+        transform: translateY(8px);
+        transition: opacity 0.18s ease, transform 0.18s ease;
+        pointer-events: none;
+        z-index: 20;
+      }
+
+      .toast.show {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 11V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2" />
+              <path d="M14 10V4a2 2 0 0 0-2-2a2 2 0 0 0-2 2v2" />
+              <path d="M10 10.5V6a2 2 0 0 0-2-2a2 2 0 0 0-2 2v8" />
+              <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15" />
+            </svg>
+          </div>
+          <div class="brand-meta">
+            <div class="brand-title">
+              Hands Live Console
+              <span class="ver-pill" id="versionPill">v0.6.0</span>
+            </div>
+            <div class="status-row">
+              <span><span class="dot warn" id="sseDot"></span> <span id="sseLabel">Connecting</span></span>
+              <span>·</span>
+              <span id="activeActionText">Idle</span>
+            </div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button id="stopBtn" class="btn-stop" title="Immediately halt desktop automation, hide HUD, and release keys">
+            Stop · Esc
+          </button>
+        </div>
+      </header>
+
+      <div class="stop-banner" id="stopBanner">
+        <div>
+          <strong>Emergency Stop Engaged</strong>
+          <span id="stopReason" style="margin-left: 6px; opacity: 0.9"></span>
+        </div>
+        <button id="resumeBtn" class="btn-resume">Resume</button>
+      </div>
+
+      <main class="main">
+        <!-- Live Viewport -->
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="dot ok" id="frameDot" style="opacity: 0.4"></span>
+              <span id="frameApp">Live Viewport</span>
+            </div>
+            <span class="card-sub" id="frameMeta">No frame yet</span>
+          </div>
+          <div class="viewport-stage" id="viewportStage">
+            <div class="viewport-empty" id="viewportEmpty">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="opacity: 0.55">
+                <rect x="2" y="3" width="20" height="14" rx="2" />
+                <line x1="8" y1="21" x2="16" y2="21" />
+                <line x1="12" y1="17" x2="12" y2="21" />
+              </svg>
+              <p>Live screenshots &amp; Set-of-Marks overlays stream here automatically during Computer Use.</p>
+            </div>
+            <div class="viewport-img-wrap" id="viewportWrap" style="display: none">
+              <img class="viewport-img" id="viewportImg" alt="Live desktop frame" />
+              <div class="click-reticle" id="clickReticle" style="display: none"></div>
+            </div>
+          </div>
+          <div class="viewport-toolbar">
+            <div class="toolbar-group">
+              <button id="snapBtn" class="btn-accent">Snap Active</button>
+              <button id="snapSomBtn" class="btn-accent">Snap SoM #1..N</button>
+            </div>
+            <div class="toolbar-group">
+              <button id="healthBtn">Check Driver</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- KPI Strip -->
+        <section class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">Total Ops</div>
+            <div class="kpi-value" id="kpiTotal">0</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">BG Zero-Focus</div>
+            <div class="kpi-value" id="kpiBg" style="color: #4ade80">0%</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Scripts</div>
+            <div class="kpi-value" id="kpiScripts" style="color: var(--indigo)">0</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Blocked</div>
+            <div class="kpi-value" id="kpiBlocked" style="color: #fbbf24">0</div>
+          </div>
+        </section>
+
+        <!-- Tabbed Inspector -->
+        <section class="card">
+          <div class="tabs-bar">
+            <div class="tabs" role="tablist">
+              <button class="tab active" data-tab="timeline">Timeline</button>
+              <button class="tab" data-tab="windows">Windows</button>
+              <button class="tab" data-tab="safety">Safety &amp; System</button>
+            </div>
+            <button id="clearBtn" style="padding: 3px 8px; font-size: 10.5px">Clear</button>
+          </div>
+
+          <!-- Tab 1: Timeline -->
+          <div class="tab-panel active" id="panel-timeline">
+            <div class="event-list" id="eventList">
+              <div class="empty-hint">No desktop actions recorded yet. Run <code>/antigravity-hands:computer-use</code> to begin.</div>
+            </div>
+          </div>
+
+          <!-- Tab 2: Windows -->
+          <div class="tab-panel" id="panel-windows">
+            <div class="win-controls">
+              <input class="input" id="winFilter" placeholder="Filter app or window title..." />
+              <button id="refreshWinBtn">Refresh</button>
+            </div>
+            <div id="winList">
+              <div class="empty-hint">Click Refresh to inspect desktop windows.</div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Safety & System -->
+          <div class="tab-panel" id="panel-safety">
+            <div class="diag-grid">
+              <div class="diag-box">
+                <div class="diag-k">Native Driver</div>
+                <div class="diag-v" id="diagDriver">Not probed</div>
+              </div>
+              <div class="diag-box">
+                <div class="diag-k">OS Platform</div>
+                <div class="diag-v" id="diagOs">—</div>
+              </div>
+              <div class="diag-box">
+                <div class="diag-k">Accessibility</div>
+                <div class="diag-v" id="diagAx">—</div>
+              </div>
+              <div class="diag-box">
+                <div class="diag-k">Screen Recording</div>
+                <div class="diag-v" id="diagScreen">—</div>
+              </div>
+            </div>
+            <div class="diag-k">Driver Capabilities</div>
+            <div class="cap-list" id="diagCaps">
+              <span class="cap-chip">Click "Check Driver" above</span>
+            </div>
+            <div class="diag-k" style="margin-top: 12px">Active Safety Guardrails</div>
+            <ul class="policy-list">
+              <li><span class="dot ok"></span> Password &amp; secure fields refused + values redacted</li>
+              <li><span class="dot ok"></span> Credential managers blocked (1Password, Keychain, Bitwarden)</li>
+              <li><span class="dot ok"></span> Destructive actions (Send / Delete / Pay) gated for confirmation</li>
+              <li><span class="dot ok"></span> Global Esc &amp; mouse-takeover emergency stop + SIGUSR1 Stop hook</li>
+            </ul>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <div class="toast" id="toast"></div>
+
+    <script>
+      (function () {
+        const params = new URLSearchParams(window.location.search);
+        const token = params.get("token") || (window.sidecar && window.sidecar.token) || "";
+
+        const el = (id) => document.getElementById(id);
+        let currentState = null;
+        let lastFrameId = null;
+        let windowsCache = [];
+
+        function showToast(msg) {
+          const t = el("toast");
+          t.textContent = msg;
+          t.classList.add("show");
+          clearTimeout(showToast._timer);
+          showToast._timer = setTimeout(() => t.classList.remove("show"), 2400);
+        }
+
+        function apiHeaders() {
+          const headers = { "Content-Type": "application/json" };
+          if (token) headers["X-Sidecar-Token"] = token;
+          return headers;
+        }
+
+        function withToken(url) {
+          if (!token) return url;
+          return url + (url.includes("?") ? "&" : "?") + "token=" + encodeURIComponent(token);
+        }
+
+        async function apiPost(path, body = {}) {
+          const res = await fetch(withToken(path), {
+            method: "POST",
+            headers: apiHeaders(),
+            body: JSON.stringify(body),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          return data;
+        }
+
+        async function apiGet(path) {
+          const res = await fetch(withToken(path));
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+          return data;
+        }
+
+        function escapeHtml(str) {
+          return String(str ?? "")
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;");
+        }
+
+        function fmtTime(iso) {
+          if (!iso) return "";
+          const d = new Date(iso);
+          return d.toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+        }
+
+        function renderState(payload) {
+          if (!payload || !payload.state) return;
+          if (payload.server_version) {
+            el("versionPill").textContent = "v" + payload.server_version;
+          }
+          const s = payload.state;
+          currentState = s;
+
+          // Active status
+          const activeText = el("activeActionText");
+          if (s.emergency_stopped) {
+            activeText.textContent = "STOPPED";
+            activeText.style.color = "#f87171";
+          } else if (s.active) {
+            activeText.textContent = s.active_action || "Working…";
+            activeText.style.color = "#38bdf8";
+          } else {
+            activeText.textContent = s.current_app ? `Last: ${s.current_app}` : "Ready";
+            activeText.style.color = "";
+          }
+
+          // Emergency stop banner & button
+          const stopBanner = el("stopBanner");
+          const stopBtn = el("stopBtn");
+          if (s.emergency_stopped) {
+            stopBanner.classList.add("visible");
+            el("stopReason").textContent = s.emergency_reason || "";
+            stopBtn.textContent = "Resume";
+            stopBtn.className = "btn-resume";
+          } else {
+            stopBanner.classList.remove("visible");
+            stopBtn.textContent = "Stop · Esc";
+            stopBtn.className = "btn-stop";
+          }
+
+          // KPIs
+          el("kpiTotal").textContent = String(s.stats.total_ops);
+          const bgPct =
+            s.stats.total_ops > 0
+              ? Math.round((s.stats.background_ops / s.stats.total_ops) * 100)
+              : 0;
+          el("kpiBg").textContent = bgPct + "%";
+          el("kpiScripts").textContent = String(s.stats.scripts_run);
+          el("kpiBlocked").textContent = String(s.stats.blocked_ops);
+
+          // Live Viewport Frame
+          const frame = s.latest_frame;
+          if (frame) {
+            el("frameDot").style.opacity = "1";
+            el("frameApp").textContent = frame.app || "Live Viewport";
+            el("frameMeta").textContent =
+              `${frame.width}×${frame.height}` +
+              (frame.annotated ? ` · SoM ${frame.marks_count}` : "") +
+              ` · ${fmtTime(frame.ts)}`;
+
+            if (frame.id !== lastFrameId) {
+              lastFrameId = frame.id;
+              const imgUrl = withToken(`/api/frame?v=${encodeURIComponent(frame.id)}`);
+              const pre = new Image();
+              pre.onload = () => {
+                el("viewportEmpty").style.display = "none";
+                el("viewportWrap").style.display = "inline-block";
+                el("viewportImg").src = imgUrl;
+                updateReticle(frame);
+              };
+              pre.src = imgUrl;
+            } else {
+              updateReticle(frame);
+            }
+          }
+
+          // Timeline
+          const list = el("eventList");
+          if (!s.events || s.events.length === 0) {
+            list.innerHTML =
+              '<div class="empty-hint">No desktop actions recorded yet. Run <code>/antigravity-hands:computer-use</code> to begin.</div>';
+          } else {
+            const rows = [...s.events].reverse().map((ev) => {
+              const modeLabel =
+                ev.mode === "background"
+                  ? "BG AX"
+                  : ev.mode === "foreground"
+                    ? "UI"
+                    : ev.mode === "script"
+                      ? "SCRIPT"
+                      : ev.mode === "observe"
+                        ? "OBSERVE"
+                        : ev.mode === "blocked"
+                          ? "BLOCKED"
+                          : "SYS";
+              const dur = typeof ev.duration_ms === "number" ? `${ev.duration_ms}ms` : "";
+              return `<div class="event-row ${ev.ok ? "" : "err"}">
+                <span class="badge ${escapeHtml(ev.mode)}">${modeLabel}</span>
+                <div class="event-main">
+                  <div class="event-top">
+                    <span class="event-tool">${escapeHtml(ev.tool)}</span>
+                    ${ev.app ? `<span class="event-app">${escapeHtml(ev.app)}</span>` : ""}
+                  </div>
+                  <div class="event-summary">${escapeHtml(ev.summary)}</div>
+                </div>
+                <div class="event-meta">
+                  <div>${fmtTime(ev.ts)}</div>
+                  <div>${dur}</div>
+                </div>
+              </div>`;
+            });
+            list.innerHTML = rows.join("");
+          }
+
+          // Driver diagnostics
+          if (s.driver_info) {
+            const d = s.driver_info;
+            el("diagDriver").textContent = `${d.driver} v${d.version}`;
+            el("diagOs").textContent = `${d.os}/${d.arch} (${d.os_version})`;
+            el("diagAx").innerHTML = d.permissions.accessibility
+              ? '<span class="dot ok"></span>GRANTED'
+              : '<span class="dot err"></span>MISSING';
+            el("diagScreen").innerHTML = d.permissions.screen_recording
+              ? '<span class="dot ok"></span>GRANTED'
+              : '<span class="dot err"></span>MISSING';
+            el("diagCaps").innerHTML = d.capabilities
+              .map((c) => `<span class="cap-chip">${escapeHtml(c)}</span>`)
+              .join("");
+          }
+        }
+
+        function updateReticle(frame) {
+          const reticle = el("clickReticle");
+          if (
+            frame &&
+            frame.click_point &&
+            frame.logical_bounds &&
+            frame.logical_bounds.width > 0 &&
+            frame.logical_bounds.height > 0
+          ) {
+            const relX =
+              ((frame.click_point.x - frame.logical_bounds.x) / frame.logical_bounds.width) * 100;
+            const relY =
+              ((frame.click_point.y - frame.logical_bounds.y) / frame.logical_bounds.height) * 100;
+            if (relX >= 0 && relX <= 100 && relY >= 0 && relY <= 100) {
+              reticle.style.left = relX.toFixed(2) + "%";
+              reticle.style.top = relY.toFixed(2) + "%";
+              reticle.style.display = "block";
+              return;
+            }
+          }
+          reticle.style.display = "none";
+        }
+
+        function renderWindows() {
+          const q = (el("winFilter").value || "").trim().toLowerCase();
+          const filtered = windowsCache.filter(
+            (w) =>
+              !q ||
+              (w.app || "").toLowerCase().includes(q) ||
+              (w.title || "").toLowerCase().includes(q)
+          );
+          const visible = filtered.filter((w) => !w.is_minimized);
+          const minimized = filtered.filter((w) => w.is_minimized);
+
+          const renderGroup = (label, items) => {
+            if (items.length === 0) return "";
+            const rows = items
+              .map(
+                (w) => `<div class="win-row">
+                  <div class="win-info">
+                    <div class="win-name">
+                      ${escapeHtml(w.app)}
+                      ${w.is_frontmost ? '<span class="badge foreground">FRONT</span>' : ""}
+                    </div>
+                    <div class="win-title">${escapeHtml(w.title || `#${w.window_id}`)}</div>
+                  </div>
+                  <div class="win-btns">
+                    <button data-focus-app="${escapeHtml(w.app)}" data-focus-wid="${w.window_id}">Focus</button>
+                    <button class="btn-accent" data-snap-app="${escapeHtml(w.app)}" data-snap-wid="${w.window_id}">Snap SoM</button>
+                  </div>
+                </div>`
+              )
+              .join("");
+            return `<div class="win-group-label">${label} (${items.length})</div>${rows}`;
+          };
+
+          const html =
+            renderGroup("Visible", visible) + renderGroup("Minimized / Other Space", minimized);
+          el("winList").innerHTML = html || '<div class="empty-hint">No matching windows.</div>';
+        }
+
+        async function loadWindows() {
+          el("refreshWinBtn").disabled = true;
+          try {
+            const data = await apiGet("/api/windows");
+            windowsCache = Array.isArray(data.windows) ? data.windows : [];
+            renderWindows();
+          } catch (err) {
+            el("winList").innerHTML = `<div class="empty-hint">${escapeHtml(err.message)}</div>`;
+          } finally {
+            el("refreshWinBtn").disabled = false;
+          }
+        }
+
+        async function loadHealth(silent = false) {
+          el("healthBtn").disabled = true;
+          try {
+            const data = await apiGet("/api/health");
+            if (data.state) renderState({ state: data.state });
+            if (!silent) showToast(`Driver ready: ${data.health.driver} v${data.health.version}`);
+          } catch (err) {
+            if (!silent) showToast("Driver check failed: " + err.message);
+          } finally {
+            el("healthBtn").disabled = false;
+          }
+        }
+
+        async function captureFrame(opts) {
+          el("snapBtn").disabled = true;
+          el("snapSomBtn").disabled = true;
+          try {
+            const data = await apiPost("/api/capture", opts);
+            if (data.state) renderState({ state: data.state });
+            showToast(
+              opts.annotate
+                ? `Captured Set-of-Marks (${data.frame?.marks_count ?? 0} marks)`
+                : "Captured active viewport"
+            );
+          } catch (err) {
+            showToast("Capture failed: " + err.message);
+          } finally {
+            el("snapBtn").disabled = false;
+            el("snapSomBtn").disabled = false;
+          }
+        }
+
+        // Event bindings
+        el("stopBtn").addEventListener("click", async () => {
+          const isStopped = Boolean(currentState && currentState.emergency_stopped);
+          try {
+            const data = await apiPost(isStopped ? "/api/reset" : "/api/stop");
+            if (data.state) renderState({ state: data.state });
+            showToast(isStopped ? "Automation resumed" : "Emergency Stop engaged");
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+
+        el("resumeBtn").addEventListener("click", async () => {
+          try {
+            const data = await apiPost("/api/reset");
+            if (data.state) renderState({ state: data.state });
+            showToast("Emergency Stop cleared");
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+
+        el("snapBtn").addEventListener("click", () => captureFrame({ annotate: false }));
+        el("snapSomBtn").addEventListener("click", () => captureFrame({ annotate: true }));
+        el("healthBtn").addEventListener("click", () => loadHealth(false));
+        el("refreshWinBtn").addEventListener("click", loadWindows);
+        el("winFilter").addEventListener("input", renderWindows);
+
+        el("clearBtn").addEventListener("click", async () => {
+          try {
+            const data = await apiPost("/api/clear");
+            if (data.state) renderState({ state: data.state });
+            showToast("Timeline cleared");
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+
+        el("winList").addEventListener("click", async (e) => {
+          const btn = e.target.closest("button");
+          if (!btn) return;
+          if (btn.dataset.focusApp) {
+            btn.disabled = true;
+            try {
+              await apiPost("/api/focus", {
+                app: btn.dataset.focusApp,
+                window_id: Number(btn.dataset.focusWid) || undefined,
+              });
+              showToast(`Focused ${btn.dataset.focusApp}`);
+            } catch (err) {
+              showToast(err.message);
+            } finally {
+              btn.disabled = false;
+            }
+          } else if (btn.dataset.snapApp) {
+            await captureFrame({
+              app: btn.dataset.snapApp,
+              window_id: Number(btn.dataset.snapWid) || undefined,
+              annotate: true,
+            });
+          }
+        });
+
+        document.querySelectorAll(".tab").forEach((tabBtn) => {
+          tabBtn.addEventListener("click", () => {
+            document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+            document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+            tabBtn.classList.add("active");
+            const id = tabBtn.dataset.tab;
+            el("panel-" + id).classList.add("active");
+            if (id === "windows" && windowsCache.length === 0) {
+              loadWindows();
+            }
+          });
+        });
+
+        // SSE live stream
+        function connectSse() {
+          const es = new EventSource(withToken("/api/events"));
+          es.onopen = () => {
+            el("sseDot").className = "dot ok pulse";
+            el("sseLabel").textContent = "Live";
+          };
+          es.onmessage = (ev) => {
+            try {
+              renderState(JSON.parse(ev.data));
+            } catch {
+              // ignore malformed event
+            }
+          };
+          es.onerror = () => {
+            el("sseDot").className = "dot warn";
+            el("sseLabel").textContent = "Reconnecting";
+          };
+        }
+
+        // Initial hydration
+        apiGet("/api/state").then(renderState).catch(() => {});
+        loadHealth(true);
+        connectSse();
+      })();
+    </script>
+  </body>
+</html>

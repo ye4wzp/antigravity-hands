@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": [
+    "../../runtime/dist/cli.js",
+    "sidecar"
+  ],
+  "restart_policy": "always",
+  "display_name": "Hands Live Console",
+  "description": "Live Computer Use viewport, Set-of-Marks visual inspector, action timeline, window switcher, and one-click Emergency Stop for Antigravity Desktop App.",
+  "has_web_ui": true,
+  "ui_config": {
+    "display_name": "Hands Live Console",
+    "views": [
+      {
+        "title": "Hands Live Console",
+        "path": "/ui.html",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE"
+      }
+    ]
+  }
+}

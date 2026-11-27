@@ -14,8 +14,9 @@
 
 ---
 
-## 核心特性（v0.5）
+## 核心特性（v0.6）
 
+- **Antigravity.app 原生 Sidecar 实时控制台（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）直接打开离线零依赖的可视化控制台——实时 SSE 推送桌面画面与 Set-of-Marks 叠图、脉冲点击坐标指示器、每步耗时与后台占比时间线、窗口一键唤起/截图标注、以及**一键可视化急停（立即触发 `SIGUSR1` 隐藏 HUD 并中断正在运行的脚本循环）**。也可通过 `npx -y antigravity-hands sidecar --port 48120` 独立在浏览器打开。
 - **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：内置零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、FIFO 串行队列防竞态与 `max_ops` 保护；像「打开 WPS PPT → 连翻 30 页 → 读标题」一次脚本几秒跑完，不再一轮一轮盲试。
 - **三层混合感知（专治微信 / WPS / 飞书 / Electron）**：
   1. 优先读系统无障碍树（`@e1..@eN`，不截屏、后台可读）；

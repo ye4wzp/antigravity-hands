@@ -18,7 +18,7 @@ It combines **accessibility-tree-first semantic control**, **a Codex `cua_repl`-
 
 ## Why Antigravity Hands?
 
-| Capability | Typical Screenshot MCP | Antigravity Hands (v0.5) |
+| Capability | Typical Screenshot MCP | Antigravity Hands (v0.6) |
 | :--- | :--- | :--- |
 | **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`) + native `repeat` bursting |
 | **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (AX/UIA tree `@e1` + auto native CJK/EN OCR `@m1`) + **Set-of-Marks** badges |
@@ -26,7 +26,7 @@ It combines **accessibility-tree-first semantic control**, **a Codex `cua_repl`-
 | **Focus & Cursor** | Constantly hijacks your screen | **Background AX/UIA first**; 4-step smart un-minimize/reopen; automatic focus, cursor & clipboard restore |
 | **Chinese / CJK / IME** | Garbled keys or broken IME | **Lossless clipboard paste** with automatic binary clipboard backup & restore |
 | **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, **`Esc` stop**, mouse-takeover yield, `<1ms` `SIGUSR1` Stop hook |
-| **Antigravity Native** | Manual JSON wiring | Full **Antigravity Plugin** (`plugin.json` + `mcp_config.json` + `hooks.json` + `skills/` + `rules/`), clean `antigravity-hands_cua/*` namespace |
+| **Antigravity.app Native** | Manual JSON wiring | Full **Antigravity Plugin + Aux Pane Sidecar (`Hands Live Console`)** with live viewport, SoM preview, timeline & one-click Stop |
 
 ---
 
@@ -71,6 +71,15 @@ Restart Antigravity / your terminal once after granting permissions, then try:
 ```
 
 Press **`Esc`** (or move your mouse sharply away) at any time to immediately halt automation and release all modifier keys.
+
+### Antigravity Desktop App Native Sidecar (`Hands Live Console`)
+In **Antigravity Desktop App**, `antigravity-hands` ships with a built-in right-hand Aux Pane Sidecar (**Hands Live Console**) featuring:
+- **Live Viewport & Set-of-Marks Preview** with pulsing click-target reticles streamed over SSE
+- **Real-Time Action Timeline** showing Background AX (`BG AX`) vs Foreground (`UI`) vs `SCRIPT` vs `BLOCKED` events with per-step latency
+- **Window Switcher** with one-click **Focus** (un-minimizes Dock windows) and **Snap SoM**
+- **One-Click Emergency Stop / Resume** + live driver/permission health diagnostics
+
+You can also launch the console standalone in any browser via `npx -y antigravity-hands sidecar --port 48120`.
 
 ### Build from Source (Contributors)
 
