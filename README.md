@@ -9,7 +9,7 @@ English | [简体中文](./README_ZH.md) | [Changelog](./CHANGELOG.md)
 It combines **accessibility-tree-first semantic control**, **a Codex `cua_repl`-inspired persistent JS sandbox (`hands_script`)**, **in-memory `ScreenCaptureKit` + native offline Chinese/English OCR**, **Set-of-Marks numbered screenshot grounding**, **lossless CJK/Unicode input**, **screenshot-invisible HUD glow**, and **instant `Esc` / mouse-takeover emergency stop**.
 
 <p align="center">
-  <img src="docs/media/som-demo.png" alt="Set-of-Marks numbered UI grounding on macOS Calculator (computed 7x8=56 in the background via AXPress)" width="260" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/som-demo.png" alt="Set-of-Marks numbered UI grounding on macOS Calculator (computed 7x8=56 in the background via AXPress)" width="260" />
   <br />
   <sub>Real macOS capture: <code>7 × 8 = 56</code> executed 100% in the background via <code>AXPress</code> (zero focus steal), followed by Set-of-Marks (<code>annotate: true</code>) numbered grounding with screenshot-invisible HUD.</sub>
 </p>
@@ -46,29 +46,18 @@ return { title: p30.window_title, lines: p30.lines.slice(0, 10) };
 
 ---
 
-## Quick Start (macOS)
+## Quick Start
 
-### Prerequisites
-- **macOS 14+** (tested on Apple Silicon macOS 15.8)
-- **Node.js 22+**
-- **Swift 5.10+** (Xcode Command Line Tools)
+### One-Command Install (macOS / Windows / Linux)
 
-### Build & Install into Antigravity
+Requires **Node.js 22+** — no Swift, .NET, or Rust toolchain needed. The installer automatically downloads the SHA-256-verified prebuilt native driver for your platform from GitHub Releases and installs a self-contained plugin into Antigravity (`agy` CLI, Desktop App, and IDE):
 
 ```bash
-git clone https://github.com/ye4wzp/antigravity-hands.git
-cd antigravity-hands
-
-npm install
-npm run build:all          # Builds TypeScript core + signed macOS Swift driver
-npm test                   # Runs unit, sandbox & MCP protocol tests
-
-# Install globally for agy CLI, Antigravity App, and Antigravity IDE
-node dist/cli.js install
-
-# Verify driver health & macOS permissions
-node dist/cli.js doctor
+npx -y antigravity-hands install
+npx -y antigravity-hands doctor
 ```
+
+> Prefer a workspace-only install? Run `npx -y antigravity-hands install --workspace`.
 
 ### Grant macOS System Permissions
 Open **System Settings → Privacy & Security** and enable your host app (**Terminal / iTerm / Antigravity**):
@@ -82,6 +71,19 @@ Restart Antigravity / your terminal once after granting permissions, then try:
 ```
 
 Press **`Esc`** (or move your mouse sharply away) at any time to immediately halt automation and release all modifier keys.
+
+### Build from Source (Contributors)
+
+```bash
+git clone https://github.com/ye4wzp/antigravity-hands.git
+cd antigravity-hands
+
+npm install
+npm run build:all          # Builds TypeScript core + signed macOS Swift driver
+npm test                   # Runs unit, sandbox & MCP protocol tests
+node dist/cli.js install
+node dist/cli.js doctor
+```
 
 ---
 

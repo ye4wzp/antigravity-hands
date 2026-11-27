@@ -7,7 +7,7 @@
 一套标准插件同时原生适配 **Antigravity 全形态**（`agy` CLI、Antigravity Desktop App、Antigravity IDE）与 **三大桌面平台**（macOS / Windows / Linux）。
 
 <p align="center">
-  <img src="docs/media/som-demo.png" alt="macOS 计算器后台无抢焦操作与 Set-of-Marks 编号叠图实测效果" width="260" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/som-demo.png" alt="macOS 计算器后台无抢焦操作与 Set-of-Marks 编号叠图实测效果" width="260" />
   <br />
   <sub>实机演示：系统「计算器」在后台通过 <code>AXPress</code> 无抢焦算完 <code>7 × 8 = 56</code>（鼠标纹丝不动），随后生成的 Set-of-Marks（<code>annotate: true</code>）编号叠图，且蓝色 HUD 光晕对截屏完全隐身。</sub>
 </p>
@@ -44,7 +44,26 @@ return { title: p30.window_title, lines: p30.lines.slice(0, 10) };
 
 ---
 
-## 快速开始（macOS）
+## 快速开始
+
+### 一键零编译安装（macOS / Windows / Linux）
+
+仅需 **Node.js 22+**，无需本地安装 Swift / .NET / Rust 编译器。安装器会自动从 GitHub Releases 下载并做 **SHA-256 校验**的对应平台原生驱动，并把完整自包含插件安装到 `~/.gemini/config/plugins/antigravity-hands`（一次覆盖 `agy` CLI / Desktop App / IDE）：
+
+```bash
+npx -y antigravity-hands install
+npx -y antigravity-hands doctor
+```
+
+> 如仅需当前项目生效，可执行 `npx -y antigravity-hands install --workspace`。
+
+在 **系统设置 → 隐私与安全性** 为宿主应用（**Terminal / iTerm / Antigravity**）开启 **辅助功能** 与 **录屏与系统录音** 权限，重启后即可在对话中直接输入：
+
+```text
+/antigravity-hands:computer-use 打开系统「备忘录」，新建一条测试笔记并写入今天的 3 条待办。
+```
+
+### 从源码编译（开发者）
 
 ```bash
 git clone https://github.com/ye4wzp/antigravity-hands.git
@@ -53,18 +72,8 @@ cd antigravity-hands
 npm install
 npm run build:all          # 编译 TypeScript 核心 + 签名 macOS Swift 原生驱动
 npm test                   # 运行单元测试、沙盒安全与 MCP 协议测试
-
-# 一键全局安装到 ~/.gemini/config/plugins/antigravity-hands（自动覆盖 agy CLI / App / IDE）
 node dist/cli.js install
-
-# 自检驱动、能力与系统权限
 node dist/cli.js doctor
-```
-
-在 **系统设置 → 隐私与安全性** 为宿主应用（**Terminal / iTerm / Antigravity**）开启 **辅助功能** 与 **录屏与系统录音** 权限，重启后即可在对话中直接输入：
-
-```text
-/antigravity-hands:computer-use 打开系统「备忘录」，新建一条测试笔记并写入今天的 3 条待办。
 ```
 
 ---

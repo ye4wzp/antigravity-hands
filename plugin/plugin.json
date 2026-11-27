@@ -1,7 +1,7 @@
 {
   "name": "antigravity-hands",
   "displayName": "Antigravity Hands",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Cross-platform Computer Use plugin for Google Antigravity (CLI, Desktop App, IDE): Codex-style persistent JS sandbox, accessibility-first control, native OCR, lossless CJK input, Set-of-Marks grounding, HUD glow, and Esc emergency stop.",
   "author": {
     "name": "ye4wzp",

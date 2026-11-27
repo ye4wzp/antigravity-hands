@@ -13,13 +13,20 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - run: cd drivers/macos && swift build -c release
-      - run: |
-          mkdir -p artifacts
-          cp drivers/macos/.build/release/antigravity-hands-driver-macos artifacts/antigravity-hands-driver-macos-arm64
+      - name: Build macOS ARM64 & Intel x64 drivers
+        run: |
+          cd drivers/macos
+          swift build -c release --arch arm64
+          swift build -c release --arch x86_64
+          ARM64_BIN="$(swift build -c release --arch arm64 --show-bin-path)/antigravity-hands-driver-macos"
+          X64_BIN="$(swift build -c release --arch x86_64 --show-bin-path)/antigravity-hands-driver-macos"
+          mkdir -p ../../artifacts
+          cp "$ARM64_BIN" ../../artifacts/antigravity-hands-driver-macos-arm64
+          cp "$X64_BIN" ../../artifacts/antigravity-hands-driver-macos-x64
+          file ../../artifacts/antigravity-hands-driver-macos-arm64 ../../artifacts/antigravity-hands-driver-macos-x64
       - uses: actions/upload-artifact@v4
         with:
-          name: driver-macos-arm64
+          name: driver-macos
           path: artifacts/*
 
   build-windows:

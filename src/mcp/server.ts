@@ -21,7 +21,7 @@ import { SafetyPolicyEngine, loadSafetyConfig } from "../safety/policy.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.5.0";
+export const SERVER_VERSION = "0.5.1";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {

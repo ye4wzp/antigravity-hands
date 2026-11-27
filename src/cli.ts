@@ -12,9 +12,9 @@ Cross-platform Computer Use plugin & MCP server for Google Antigravity (CLI, App
 
 Usage:
   antigravity-hands mcp                          Start MCP stdio server
-  antigravity-hands install [--scope global|workspace]
+  antigravity-hands install [--workspace | --scope global|workspace] [--no-download]
                                                  Install as Antigravity plugin
-  antigravity-hands uninstall [--scope global|workspace]
+  antigravity-hands uninstall [--workspace | --scope global|workspace]
                                                  Remove Antigravity plugin
   antigravity-hands doctor                       Verify driver & OS permissions
   antigravity-hands hook <stop|post-tool-use>    Run Antigravity lifecycle hook
@@ -23,6 +23,9 @@ Usage:
 }
 
 function parseScope(args: string[]): InstallScope {
+  if (args.includes("--workspace")) {
+    return "workspace";
+  }
   const idx = args.indexOf("--scope");
   if (idx !== -1 && args[idx + 1] === "workspace") {
     return "workspace";
@@ -74,13 +77,16 @@ async function main(): Promise<void> {
 
   if (cmd === "install") {
     const scope = parseScope(args.slice(1));
-    const res = installPlugin({ scope });
+    const allowDownload = !args.includes("--no-download");
+    const res = await installPlugin({ scope, allowDownload });
     console.log(`Installed Antigravity plugin (${scope}) at:\n  ${res.targetDir}`);
-    if (!res.driverFound) {
-      console.log("\nWarning: Native platform driver binary was not found yet.");
-      console.log("Run `npm run build:macos` (or build your platform driver) and then `antigravity-hands doctor`.");
+    if (res.driverPath) {
+      console.log(`Native driver (${res.driverSource}):\n  ${res.driverPath}`);
+      console.log("\nRun `npx -y antigravity-hands doctor` to verify permissions, then restart Antigravity / agy.");
     } else {
-      console.log("\nRun `antigravity-hands doctor` to verify permissions, then restart Antigravity / agy.");
+      console.log("\nWarning: Native platform driver binary could not be resolved.");
+      if (res.downloadError) console.log(`Download error: ${res.downloadError}`);
+      console.log("Build your platform driver locally (e.g. `npm run build:macos`) or check GitHub Releases.");
     }
     return;
   }

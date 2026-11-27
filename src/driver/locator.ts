@@ -1,9 +1,37 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const PACKAGE_ROOT = path.resolve(__dirname, "..", "..");
+
+function resolvePackageRoot(): string {
+  let dir = __dirname;
+  for (let i = 0; i < 6; i++) {
+    if (fs.existsSync(path.join(dir, "package.json"))) {
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.resolve(__dirname, "..", "..");
+}
+
+export const PACKAGE_ROOT = resolvePackageRoot();
+
+let cachedVersion: string | null = null;
+export function getPackageVersion(): string {
+  if (cachedVersion) return cachedVersion;
+  try {
+    const pkgPath = path.join(PACKAGE_ROOT, "package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    cachedVersion = pkg.version ?? "0.5.1";
+  } catch {
+    cachedVersion = "0.5.1";
+  }
+  return cachedVersion;
+}
 
 export interface DriverLocation {
   platform: NodeJS.Platform;
@@ -17,6 +45,8 @@ export interface DriverLocation {
 export function locateDriverBinary(): DriverLocation {
   const platform = process.platform;
   const arch = process.arch;
+  const version = getPackageVersion();
+  const userCacheDir = path.join(os.homedir(), ".gemini", "antigravity-hands", "bin", `v${version}`);
 
   let binaryName: string;
   let devCandidates: string[];
@@ -27,28 +57,34 @@ export function locateDriverBinary(): DriverLocation {
     devCandidates = [
       path.join(PACKAGE_ROOT, "bin", binaryName),
       path.join(PACKAGE_ROOT, "bin", `${binaryName}-${arch}`),
+      path.join(userCacheDir, binaryName),
       path.join(PACKAGE_ROOT, "drivers", "macos", ".build", "release", binaryName),
       path.join(PACKAGE_ROOT, "drivers", "macos", ".build", "debug", binaryName),
     ];
-    buildHint = "Run `npm run build:macos` inside the antigravity-hands repository (requires Swift 5.10+).";
+    buildHint =
+      "Run `npx -y antigravity-hands install` to auto-download the prebuilt macOS driver, or `npm run build:macos` from source.";
   } else if (platform === "win32") {
     binaryName = "antigravity-hands-driver-windows.exe";
     devCandidates = [
       path.join(PACKAGE_ROOT, "bin", binaryName),
       path.join(PACKAGE_ROOT, "bin", `antigravity-hands-driver-windows-${arch}.exe`),
+      path.join(userCacheDir, binaryName),
       path.join(PACKAGE_ROOT, "drivers", "windows", "bin", "Release", "net8.0-windows10.0.19041.0", `win-${arch}`, "publish", binaryName),
       path.join(PACKAGE_ROOT, "drivers", "windows", "bin", "Release", "net8.0-windows10.0.19041.0", binaryName),
     ];
-    buildHint = "Run `cd drivers/windows && dotnet publish -c Release -r win-x64` (.NET 8 SDK required).";
+    buildHint =
+      "Run `npx -y antigravity-hands install` to auto-download the prebuilt Windows driver, or `cd drivers/windows && dotnet publish -c Release -r win-x64`.";
   } else {
     binaryName = "antigravity-hands-driver-linux";
     devCandidates = [
       path.join(PACKAGE_ROOT, "bin", binaryName),
       path.join(PACKAGE_ROOT, "bin", `${binaryName}-${arch}`),
+      path.join(userCacheDir, binaryName),
       path.join(PACKAGE_ROOT, "drivers", "linux", "target", "release", binaryName),
       path.join(PACKAGE_ROOT, "drivers", "linux", "target", "debug", binaryName),
     ];
-    buildHint = "Run `cd drivers/linux && cargo build --release` (Rust toolchain required).";
+    buildHint =
+      "Run `npx -y antigravity-hands install` to auto-download the prebuilt Linux driver, or `cd drivers/linux && cargo build --release`.";
   }
 
   const searchedPaths: string[] = [];

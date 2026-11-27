@@ -2,6 +2,11 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.5.1] - 2026-11-27
+- **Zero-Compile `npx` Distribution**: `npx -y antigravity-hands install` now downloads the platform-matched prebuilt native driver from GitHub Releases, strictly verifies it against `SHA256SUMS.txt`, and ad-hoc signs it on macOS.
+- **Self-Contained Plugin Runtime**: Installer copies compiled runtime (`dist/`, `package.json`) and native binary (`bin/`) into `<pluginDir>/runtime/`, ensuring installed Antigravity plugins keep working permanently after ephemeral `npx` caches are cleaned.
+- **macOS Intel (`x64`) Prebuilt Binary**: Release pipeline now builds and publishes all 4 prebuilt drivers (`macos-arm64`, `macos-x64`, `windows.exe`, `linux-x64`) with `SHA256SUMS.txt`.
+
 ## [0.5.0] - 2026-11-27
 - **macOS In-Memory `ScreenCaptureKit`**: Upgraded silent window capture & OCR from shelling out to `screencapture` temp PNG files to native macOS 14+ `SCScreenshotManager.captureImage` in-memory frames (with seamless `screencapture -l` fallback).
 - **Compact `hands_script` Returns**: Added `obs.lines` (deduplicated text array) and `obs.items` (`{ref, role, label, value}`) to `hands.observe()` inside scripts, plus automatic nested-observe compaction and output length capping to prevent host temp-file spill (`output.txt`).

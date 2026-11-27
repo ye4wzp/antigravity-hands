@@ -2,6 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PACKAGE_ROOT, locateDriverBinary } from "../driver/locator.js";
+import {
+  downloadPrebuiltDriver,
+  installExecutableFile,
+} from "../driver/downloader.js";
 import { StdioDriverClient } from "../driver/client.js";
 import type { DriverHealth } from "../types.js";
 
@@ -14,19 +18,59 @@ export function getPluginTargetDir(scope: InstallScope, cwd = process.cwd()): st
   return path.join(os.homedir(), ".gemini", "config", "plugins", "antigravity-hands");
 }
 
-export function installPlugin(options: { scope: InstallScope; cwd?: string }): {
+export async function installPlugin(options: {
+  scope: InstallScope;
+  cwd?: string;
+  allowDownload?: boolean;
+}): Promise<{
   targetDir: string;
   cliEntry: string;
-  driverFound: boolean;
-} {
+  driverPath: string | null;
+  driverSource: "local" | "downloaded" | "missing";
+  downloadError?: string;
+}> {
   const sourcePluginDir = path.join(PACKAGE_ROOT, "plugin");
   const targetDir = getPluginTargetDir(options.scope, options.cwd);
-  const cliEntry = path.join(PACKAGE_ROOT, "dist", "cli.js");
+  const runtimeDir = path.join(targetDir, "runtime");
+  const runtimeDistDir = path.join(runtimeDir, "dist");
+  const runtimeBinDir = path.join(runtimeDir, "bin");
+  const cliEntry = path.join(runtimeDistDir, "cli.js");
   const nodeExec = process.execPath;
 
   fs.mkdirSync(path.dirname(targetDir), { recursive: true });
   fs.rmSync(targetDir, { recursive: true, force: true });
   fs.cpSync(sourcePluginDir, targetDir, { recursive: true });
+
+  // Copy compiled JS runtime into plugin/runtime/ so `npx antigravity-hands install`
+  // remains 100% self-contained even after npm cleans ephemeral npx temp caches.
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  fs.cpSync(path.join(PACKAGE_ROOT, "dist"), runtimeDistDir, { recursive: true });
+  fs.copyFileSync(
+    path.join(PACKAGE_ROOT, "package.json"),
+    path.join(runtimeDir, "package.json")
+  );
+
+  // Resolve local native driver or auto-download verified prebuilt binary from GitHub Release
+  const located = locateDriverBinary();
+  let driverPath: string | null = null;
+  let driverSource: "local" | "downloaded" | "missing" = "missing";
+  let downloadError: string | undefined;
+
+  if (located.resolvedPath) {
+    const targetBin = path.join(runtimeBinDir, located.binaryName);
+    const buf = fs.readFileSync(located.resolvedPath);
+    installExecutableFile(buf, targetBin);
+    driverPath = targetBin;
+    driverSource = "local";
+  } else if (options.allowDownload !== false) {
+    try {
+      const dl = await downloadPrebuiltDriver({ destDir: runtimeBinDir });
+      driverPath = dl.binaryPath;
+      driverSource = "downloaded";
+    } catch (err) {
+      downloadError = err instanceof Error ? err.message : String(err);
+    }
+  }
 
   // Use concise MCP key "cua" so Antigravity namespaces tools cleanly as antigravity-hands_cua/hands_*
   const mcpConfig = {
@@ -60,11 +104,12 @@ export function installPlugin(options: { scope: InstallScope; cwd?: string }): {
     "utf8"
   );
 
-  const driver = locateDriverBinary();
   return {
     targetDir,
     cliEntry,
-    driverFound: driver.resolvedPath !== null,
+    driverPath,
+    driverSource,
+    downloadError,
   };
 }
 
@@ -84,6 +129,15 @@ export async function runDoctor(): Promise<number> {
   const driverLoc = locateDriverBinary();
   const globalDir = getPluginTargetDir("global");
   const workspaceDir = getPluginTargetDir("workspace");
+  const globalRuntimeDriver = path.join(globalDir, "runtime", "bin", driverLoc.binaryName);
+  const workspaceRuntimeDriver = path.join(workspaceDir, "runtime", "bin", driverLoc.binaryName);
+  const effectiveDriver =
+    driverLoc.resolvedPath ??
+    (fs.existsSync(globalRuntimeDriver)
+      ? globalRuntimeDriver
+      : fs.existsSync(workspaceRuntimeDriver)
+        ? workspaceRuntimeDriver
+        : null);
 
   console.log("Antigravity Hands — Doctor\n");
   console.log(`Node.js:          ${process.version} (${process.platform}/${process.arch})`);
@@ -91,15 +145,18 @@ export async function runDoctor(): Promise<number> {
   console.log(`Global plugin:    ${fs.existsSync(globalDir) ? `installed (${globalDir})` : "not installed"}`);
   console.log(`Workspace plugin: ${fs.existsSync(workspaceDir) ? `installed (${workspaceDir})` : "not installed"}`);
   console.log(
-    `Native driver:    ${driverLoc.resolvedPath ?? `MISSING (${driverLoc.binaryName})`}`
+    `Native driver:    ${effectiveDriver ?? `MISSING (${driverLoc.binaryName})`}`
   );
 
-  if (!driverLoc.resolvedPath) {
+  if (!effectiveDriver) {
     console.log(`\nNext step: ${driverLoc.buildHint}`);
     return 1;
   }
 
-  const client = new StdioDriverClient({ defaultTimeoutMs: 5000 });
+  const client = new StdioDriverClient({
+    binaryPath: effectiveDriver,
+    defaultTimeoutMs: 5000,
+  });
   try {
     const health = await client.call<DriverHealth>("health");
     console.log(`Driver version:   ${health.driver} v${health.version} (OS ${health.os_version})`);
