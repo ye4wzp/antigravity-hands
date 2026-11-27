@@ -4,7 +4,6 @@
   <p><strong>Give Google Antigravity Codex-level hands and eyes across macOS, Windows, and Linux.</strong></p>
   <p>
     <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/v/antigravity-hands?color=0ea5e9&label=npm" alt="npm version" /></a>
-    <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/dm/antigravity-hands?color=22c55e&label=downloads" alt="npm downloads" /></a>
     <a href="https://github.com/ye4wzp/antigravity-hands/releases/latest"><img src="https://img.shields.io/github/v/release/ye4wzp/antigravity-hands?color=6366f1&label=release" alt="GitHub release" /></a>
     <a href="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml"><img src="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-1e293b" alt="Platforms" />
@@ -49,6 +48,8 @@ npx -y antigravity-hands doctor
 | **macOS Notes AX Observe** (200 UI nodes) | Slow PNG + Vision LLM round-trip | **`552 ms`** via batched `AXUIElementCopyMultipleAttributeValues` (**5.4× faster** than serial AX) |
 | **Cold-launch `"Notes"` → `"备忘录"` + CJK Note + 78 SoM Marks** | Fails on localized OS names / IME garble | **`4.47s`** in **1 script** · zero shell fallback, lossless CJK paste |
 | **WPS Office 38-slide PPT → Jump to Slide 30 & Read Titles** | 10+ scroll/screenshot turns (~45s+) | **1 `hands_script` call** with native `pagedown` burst (`repeat: 29`) |
+
+<sub>*Methodology: Measured on Apple Silicon macOS 15.8.2 · Node v24.12; wall-clock tool execution time inside `hands_script` (excluding LLM think time). The 5.4× speedup compares serial AX IPC (`v0.6.1`, 2,744–3,005 ms) against batched `AXUIElementCopyMultipleAttributeValues` (`v0.6.2+`, 552 ms) on the same 200-node macOS Notes window.*</sub>
 
 ---
 

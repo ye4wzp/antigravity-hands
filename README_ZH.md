@@ -4,9 +4,8 @@
   <p><strong>为 Google Antigravity 打造的跨平台开源 Computer Use 插件、MCP 服务与桌面端原生 Sidecar 控制台，带来接近 Codex 的丝滑桌面操控体验。</strong></p>
   <p>
     <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/v/antigravity-hands?color=0ea5e9&label=npm" alt="npm version" /></a>
-    <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/dm/antigravity-hands?color=22c55e&label=downloads" alt="npm downloads" /></a>
     <a href="https://github.com/ye4wzp/antigravity-hands/releases/latest"><img src="https://img.shields.io/github/v/release/ye4wzp/antigravity-hands?color=6366f1&label=release" alt="GitHub release" /></a>
-    <a href="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ye4wzp/antigravity-hands/ci.yml?label=CI" alt="CI" /></a>
+    <a href="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml"><img src="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-1e293b" alt="Platforms" />
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
   </p>
@@ -46,6 +45,8 @@ npx -y antigravity-hands doctor
 | **macOS 备忘录无障碍观测**（200 节点大窗口） | 截 PNG + 视觉模型来回解析 | **`552 ms`**（批量 `AXUIElementCopyMultipleAttributeValues` IPC，**提速 5.4 倍**） |
 | **英文名 `"Notes"` 冷启动「备忘录」+ 写中文 + 78 编号标注** | 中文系统找不到应用 / 输入法乱码 | **`4.47 秒`** 单脚本零报错直达，中英文应用名互通、中文无损粘贴 |
 | **WPS 38 页 PPT 翻到第 30 页并读取标题** | 10+ 轮滚屏截屏猜测（45 秒+） | **1 次 `hands_script` 几秒直达**（原生 `pagedown` 高速连发） |
+
+<sub>*实测口径：Apple Silicon macOS 15.8.2 · Node v24.12，记录 `hands_script` 工具内壁钟执行时间（不含模型思考耗时）；5.4× 提速为同一 200 节点 macOS「备忘录」窗口下 `v0.6.1` 串行 AX IPC（2,744–3,005 ms）与 `v0.6.2+` 批量 `AXUIElementCopyMultipleAttributeValues`（552 ms）实机对照。*</sub>
 
 ---
 
