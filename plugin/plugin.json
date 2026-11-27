@@ -1,7 +1,7 @@
 {
   "name": "antigravity-hands",
   "displayName": "Antigravity Hands",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Cross-platform Computer Use plugin, MCP server, and Antigravity Desktop App Live Console sidecar: Codex-style persistent JS sandbox, accessibility-first control, native OCR, Set-of-Marks grounding, lossless CJK input, HUD glow, and Esc emergency stop.",
   "author": {
     "name": "ye4wzp",

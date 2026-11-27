@@ -4,6 +4,89 @@ import CoreGraphics
 import Foundation
 
 enum WindowManager {
+    private static let localizedAliasMap: [String: [String]] = [
+        "备忘录": ["Notes", "com.apple.Notes"],
+        "notes": ["备忘录", "com.apple.Notes"],
+        "计算器": ["Calculator", "com.apple.calculator"],
+        "calculator": ["计算器", "com.apple.calculator"],
+        "访达": ["Finder", "com.apple.finder"],
+        "finder": ["访达", "com.apple.finder"],
+        "微信": ["WeChat", "com.tencent.xinWeChat"],
+        "wechat": ["微信", "com.tencent.xinWeChat"],
+        "终端": ["Terminal", "com.apple.Terminal"],
+        "terminal": ["终端", "com.apple.Terminal"],
+        "系统设置": ["System Settings", "System Preferences", "com.apple.systempreferences"],
+        "system settings": ["系统设置", "com.apple.systempreferences"],
+        "日历": ["Calendar", "com.apple.iCal"],
+        "calendar": ["日历", "com.apple.iCal"],
+        "邮件": ["Mail", "com.apple.mail"],
+        "mail": ["邮件", "com.apple.mail"],
+        "提醒事项": ["Reminders", "com.apple.reminders"],
+        "reminders": ["提醒事项", "com.apple.reminders"],
+        "音乐": ["Music", "com.apple.Music"],
+        "music": ["音乐", "com.apple.Music"],
+        "照片": ["Photos", "com.apple.Photos"],
+        "photos": ["照片", "com.apple.Photos"],
+        "信息": ["Messages", "com.apple.MobileSMS"],
+        "messages": ["信息", "com.apple.MobileSMS"],
+        "预览": ["Preview", "com.apple.Preview"],
+        "preview": ["预览", "com.apple.Preview"],
+        "活动监视器": ["Activity Monitor", "com.apple.ActivityMonitor"],
+        "activity monitor": ["活动监视器", "com.apple.ActivityMonitor"],
+        "飞书": ["Lark", "Feishu", "com.electron.lark"],
+        "feishu": ["飞书", "Lark", "com.electron.lark"],
+        "safari浏览器": ["Safari", "com.apple.Safari"],
+        "safari": ["Safari浏览器", "com.apple.Safari"]
+    ]
+
+    private static func queryCandidates(for raw: String) -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        var out: [String] = [lower]
+        if let aliases = localizedAliasMap[lower] {
+            for a in aliases {
+                let al = a.lowercased()
+                if !out.contains(al) { out.append(al) }
+            }
+        }
+        return out
+    }
+
+    private static func runningAppIdentifiers(_ app: NSRunningApplication) -> [String] {
+        var names: [String] = []
+        if let loc = app.localizedName, !loc.isEmpty {
+            names.append(loc.lowercased())
+        }
+        if let bundleName = app.bundleURL?.deletingPathExtension().lastPathComponent, !bundleName.isEmpty {
+            names.append(bundleName.lowercased())
+        }
+        if let bid = app.bundleIdentifier, !bid.isEmpty {
+            names.append(bid.lowercased())
+        }
+        return names
+    }
+
+    private static func buildPidNameMap() -> [Int: [String]] {
+        var map: [Int: [String]] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            map[Int(app.processIdentifier)] = runningAppIdentifiers(app)
+        }
+        return map
+    }
+
+    private static func matchesQuery(names: [String], queries: [String], exact: Bool) -> Bool {
+        for q in queries {
+            for n in names {
+                if exact {
+                    if n == q { return true }
+                } else {
+                    if n.contains(q) { return true }
+                }
+            }
+        }
+        return false
+    }
+
     static func listWindows(appFilter: String?, includeMinimized: Bool) -> ListWindowsResultDTO {
         let ownPid = ProcessInfo.processInfo.processIdentifier
         let frontmostApp = NSWorkspace.shared.frontmostApplication
@@ -19,7 +102,9 @@ enum WindowManager {
             rawList = onScreenList
         }
 
-        let needle = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let needle = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let queries = needle.isEmpty ? [] : queryCandidates(for: needle)
+        let pidNames = queries.isEmpty ? [:] : buildPidNameMap()
         var results: [WindowInfoDTO] = []
 
         for info in rawList {
@@ -41,8 +126,10 @@ enum WindowManager {
             if cgRect.width < 60 || cgRect.height < 40 { continue }
             if title.isEmpty && cgRect.height < 60 { continue }
 
-            if let needle = needle, !needle.isEmpty {
-                if !ownerName.lowercased().contains(needle) {
+            if !queries.isEmpty {
+                var names = pidNames[pid] ?? []
+                names.append(ownerName.lowercased())
+                if !matchesQuery(names: names, queries: queries, exact: false) {
                     continue
                 }
             }
@@ -120,18 +207,32 @@ enum WindowManager {
         }
 
         if let appName = app?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty {
-            let lower = appName.lowercased()
-            let exactMatches = list.filter { $0.app.lowercased() == lower }
+            let queries = queryCandidates(for: appName)
+            let pidNames = buildPidNameMap()
+
+            let exactMatches = list.filter { w in
+                var names = pidNames[w.pid] ?? []
+                names.append(w.app.lowercased())
+                return matchesQuery(names: names, queries: queries, exact: true)
+            }
             if let best = bestWindow(in: exactMatches) {
                 return best
             }
-            let partialMatches = list.filter { $0.app.lowercased().contains(lower) }
+
+            let partialMatches = list.filter { w in
+                var names = pidNames[w.pid] ?? []
+                names.append(w.app.lowercased())
+                return matchesQuery(names: names, queries: queries, exact: false)
+            }
             if let best = bestWindow(in: partialMatches) {
                 return best
             }
-            if let running = NSWorkspace.shared.runningApplications.first(where: {
-                ($0.localizedName?.lowercased() ?? "") == lower ||
-                ($0.localizedName?.lowercased() ?? "").contains(lower)
+
+            let runningApps = NSWorkspace.shared.runningApplications
+            if let running = runningApps.first(where: {
+                matchesQuery(names: runningAppIdentifiers($0), queries: queries, exact: true)
+            }) ?? runningApps.first(where: {
+                matchesQuery(names: runningAppIdentifiers($0), queries: queries, exact: false)
             }) {
                 return WindowInfoDTO(
                     window_id: 0,
@@ -143,6 +244,7 @@ enum WindowManager {
                     is_minimized: true
                 )
             }
+
             throw DriverError.windowNotFound("No running window/application matched \"\(appName)\"")
         }
 
@@ -153,8 +255,47 @@ enum WindowManager {
         throw DriverError.windowNotFound("No visible desktop windows found.")
     }
 
+    /// Resolves localized display names (e.g. "备忘录" -> /System/Applications/Notes.app)
+    /// as well as English bundle names & bundle IDs across standard macOS app directories.
+    private static func findAppBundleURL(matching appName: String) -> URL? {
+        let queries = queryCandidates(for: appName)
+        let fm = FileManager.default
+        let searchDirs = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Applications")
+        ]
+
+        var partialHit: URL?
+        for dir in searchDirs {
+            let dirURL = URL(fileURLWithPath: dir)
+            guard let items = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            for item in items where item.pathExtension.lowercased() == "app" {
+                let fileName = item.deletingPathExtension().lastPathComponent.lowercased()
+                let displayName = fm.displayName(atPath: item.path)
+                    .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored])
+                    .lowercased()
+                let names = [fileName, displayName]
+                if matchesQuery(names: names, queries: queries, exact: true) {
+                    return item
+                }
+                if partialHit == nil && matchesQuery(names: names, queries: queries, exact: false) {
+                    partialHit = item
+                }
+            }
+        }
+        return partialHit
+    }
+
     /// Reliably brings a macOS app/window to front:
-    /// 1) Launches the app if not running (when launch=true)
+    /// 1) Launches the app if not running (resolving both localized & English names when launch=true)
     /// 2) Unhides & activates the running application
     /// 3) Un-minimizes Dock-minimized AXWindows & sends AXRaise
     /// 4) If still windowless/off-screen (e.g. WPS/Chrome with closed main window), reopens via `/usr/bin/open`
@@ -170,10 +311,24 @@ enum WindowManager {
             guard launch, let appName = app?.trimmingCharacters(in: .whitespacesAndNewlines), !appName.isEmpty else {
                 throw error
             }
-            try openViaLaunchServices(appName: appName, bundleURL: nil)
+            let resolvedURL = findAppBundleURL(matching: appName)
+            try openViaLaunchServices(appName: appName, bundleURL: resolvedURL)
             relaunched = true
-            Thread.sleep(forTimeInterval: 0.65)
-            target = try resolveWindow(app: appName, pid: nil, windowId: nil)
+
+            // Poll up to 2.0s for the newly launched process/window to appear
+            let deadline = Date().addingTimeInterval(2.0)
+            var found: WindowInfoDTO?
+            while Date() < deadline {
+                if let win = try? resolveWindow(app: appName, pid: nil, windowId: nil) {
+                    found = win
+                    if win.window_id > 0 && !win.is_minimized { break }
+                }
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+            guard let launchedTarget = found else {
+                throw DriverError.windowNotFound("Launched \"\(appName)\" but no window/process appeared within 2s.")
+            }
+            target = launchedTarget
         }
 
         guard let running = NSRunningApplication(processIdentifier: pid_t(target.pid)) else {
@@ -238,12 +393,13 @@ enum WindowManager {
     }
 
     private static func waitForOnScreenWindow(pid: Int, app: String, timeout: TimeInterval) -> WindowInfoDTO? {
+        let queries = queryCandidates(for: app)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let onScreen = listWindows(appFilter: nil, includeMinimized: false).windows
             let byPid = onScreen.filter { $0.pid == pid }
             if let best = bestWindow(in: byPid) { return best }
-            let byName = onScreen.filter { $0.app.lowercased() == app.lowercased() }
+            let byName = onScreen.filter { matchesQuery(names: [$0.app.lowercased()], queries: queries, exact: true) }
             if let best = bestWindow(in: byName) { return best }
             Thread.sleep(forTimeInterval: 0.08)
         }

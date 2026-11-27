@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,6 +91,38 @@ export function installExecutableFile(sourceBuffer: Buffer, destPath: string): v
   }
 }
 
+async function fetchUrlBuffer(url: string): Promise<Buffer> {
+  try {
+    const res = await fetch(url, {
+      redirect: "follow",
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} for ${url}`);
+    }
+    return Buffer.from(await res.arrayBuffer());
+  } catch (fetchErr) {
+    // Fallback to system `curl`, which natively honors HTTPS_PROXY / ALL_PROXY / macOS system proxy
+    return new Promise<Buffer>((resolve, reject) => {
+      const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
+      execFile(
+        curlBin,
+        ["-fsSL", "--connect-timeout", "15", "--max-time", "120", url],
+        { encoding: "buffer", maxBuffer: 250 * 1024 * 1024 },
+        (curlErr, stdout) => {
+          if (curlErr || !stdout || stdout.length === 0) {
+            const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+            const curlMsg = curlErr instanceof Error ? curlErr.message : String(curlErr ?? "empty");
+            reject(new Error(`Download failed for ${url} (fetch: ${msg}; curl: ${curlMsg})`));
+            return;
+          }
+          resolve(stdout);
+        }
+      );
+    });
+  }
+}
+
 export async function downloadPrebuiltDriver(options?: {
   version?: string;
   destDir?: string;
@@ -124,30 +156,17 @@ export async function downloadPrebuiltDriver(options?: {
     };
   }
 
-  const baseUrl = `https://github.com/${repo}/releases/download/v${version}`;
+  const customBase = process.env.ANTIGRAVITY_HANDS_RELEASE_BASE_URL?.trim().replace(/\/+$/, "");
+  const baseUrl = customBase || `https://github.com/${repo}/releases/download/v${version}`;
   const assetUrl = `${baseUrl}/${spec.assetName}`;
   const sumsUrl = `${baseUrl}/SHA256SUMS.txt`;
 
-  const [assetRes, sumsRes] = await Promise.all([
-    fetch(assetUrl, { redirect: "follow" }),
-    fetch(sumsUrl, { redirect: "follow" }),
+  const [binaryBuf, sumsBuf] = await Promise.all([
+    fetchUrlBuffer(assetUrl),
+    fetchUrlBuffer(sumsUrl),
   ]);
 
-  if (!assetRes.ok) {
-    throw new Error(
-      `Failed to download ${assetUrl} (HTTP ${assetRes.status}). Verify release v${version} exists or build the driver locally.`
-    );
-  }
-
-  const binaryBuf = Buffer.from(await assetRes.arrayBuffer());
-
-  if (!sumsRes.ok) {
-    throw new Error(
-      `Failed to download checksum manifest ${sumsUrl} (HTTP ${sumsRes.status}). Refusing to install unverified binary.`
-    );
-  }
-
-  const sumsText = await sumsRes.text();
+  const sumsText = sumsBuf.toString("utf8");
   const sums = parseSha256Sums(sumsText);
   const expected = sums.get(spec.assetName);
   if (!expected) {

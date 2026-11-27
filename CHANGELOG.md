@@ -2,6 +2,11 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.6.2] - 2026-11-27
+- **macOS Bilingual App Resolution (`Notes` ↔ `备忘录`, `Calculator` ↔ `计算器`, etc.)**: `list_windows`, `resolveWindow`, and `focus_app` now match `localizedName`, `.app` bundle filename, `bundleIdentifier`, and localized display names across `/Applications` and `/System/Applications` with a 2s startup poll — fixing `window_not_found` on localized macOS systems.
+- **Batched macOS AX IPC (`AXUIElementCopyMultipleAttributeValues`)**: Replaced 14–15 per-node serial IPC calls with a single batched Mach IPC call plus lazy action/settable probing, dramatically accelerating `hands_observe` on large macOS apps like Notes, Finder, and Safari.
+- **Proxy-Aware Prebuilt Driver Downloader**: Added automatic `curl -fsSL` fallback (honoring `HTTPS_PROXY` / `ALL_PROXY` / macOS system proxies) and `ANTIGRAVITY_HANDS_RELEASE_BASE_URL` mirror support with strict SHA-256 verification.
+
 ## [0.6.1] - 2026-11-27
 - **Automated npm Trusted Publishing (OIDC + Provenance)**: Added `publish-npm` job to `.github/workflows/release.yml` so every `v*` release automatically publishes prebuilt drivers to GitHub Releases first and then publishes the verified npm package with cryptographic provenance attestation.
 

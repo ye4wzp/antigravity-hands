@@ -5,7 +5,7 @@ namespace HandsDriverWin;
 
 public static class Program
 {
-    private const string DriverVersion = "0.6.1";
+    private const string DriverVersion = "0.6.2";
 
     public static async Task Main()
     {
