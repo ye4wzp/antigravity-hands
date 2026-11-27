@@ -26,9 +26,9 @@ export function getPackageVersion(): string {
   try {
     const pkgPath = path.join(PACKAGE_ROOT, "package.json");
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    cachedVersion = pkg.version ?? "0.6.0";
+    cachedVersion = pkg.version ?? "0.6.1";
   } catch {
-    cachedVersion = "0.6.0";
+    cachedVersion = "0.6.1";
   }
   return cachedVersion;
 }

@@ -2,6 +2,9 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.6.1] - 2026-11-27
+- **Automated npm Trusted Publishing (OIDC + Provenance)**: Added `publish-npm` job to `.github/workflows/release.yml` so every `v*` release automatically publishes prebuilt drivers to GitHub Releases first and then publishes the verified npm package with cryptographic provenance attestation.
+
 ## [0.6.0] - 2026-11-27
 - **Antigravity Desktop App Native Sidecar (`Hands Live Console`)**: Added native `sidecars/hands_console/sidecar.json` (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) and zero-dependency HTTP/SSE live console backend (`antigravity-hands sidecar`).
 - **Real-Time Telemetry & One-Click Emergency Stop**: Added atomic cross-process `TelemetryStore` streaming live screenshots, Set-of-Marks captures, click target reticles, action timeline (`BG AX` / `UI` / `SCRIPT` / `OBSERVE` / `BLOCKED`), KPI metrics, and instant one-click Emergency Stop that signals active drivers (`SIGUSR1`) and halts in-flight `hands_script` / `hands_batch` loops.
