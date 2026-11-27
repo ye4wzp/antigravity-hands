@@ -1,65 +1,102 @@
-# Antigravity Hands
-
-**Give Google Antigravity Codex-level hands and eyes across macOS, Windows, and Linux.**
-
-English | [简体中文](./README_ZH.md) | [Changelog](./CHANGELOG.md)
-
-`antigravity-hands` is an open-source, native **Computer Use plugin & MCP server** built specifically for **Google Antigravity** — working seamlessly across **Antigravity CLI (`agy`)**, **Antigravity Desktop App**, and **Antigravity IDE**.
-
-It combines **accessibility-tree-first semantic control**, **a Codex `cua_repl`-inspired persistent JS sandbox (`hands_script`)**, **in-memory `ScreenCaptureKit` + native offline Chinese/English OCR**, **Set-of-Marks numbered screenshot grounding**, **lossless CJK/Unicode input**, **screenshot-invisible HUD glow**, and **instant `Esc` / mouse-takeover emergency stop**.
+<div align="center">
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/plugin/assets/logo.svg" alt="Antigravity Hands Logo" width="76" />
+  <h1>Antigravity Hands</h1>
+  <p><strong>Give Google Antigravity Codex-level hands and eyes across macOS, Windows, and Linux.</strong></p>
+  <p>
+    <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/v/antigravity-hands?color=0ea5e9&label=npm" alt="npm version" /></a>
+    <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/dm/antigravity-hands?color=22c55e&label=downloads" alt="npm downloads" /></a>
+    <a href="https://github.com/ye4wzp/antigravity-hands/releases/latest"><img src="https://img.shields.io/github/v/release/ye4wzp/antigravity-hands?color=6366f1&label=release" alt="GitHub release" /></a>
+    <a href="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml"><img src="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-1e293b" alt="Platforms" />
+    <img src="https://img.shields.io/badge/node-%3E%3D22-339933" alt="Node 22+" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+  </p>
+  <p>
+    <strong>English</strong> · <a href="./README_ZH.md">简体中文</a> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./docs/ARCHITECTURE.md">Architecture</a>
+  </p>
+</div>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/som-demo.png" alt="Set-of-Marks numbered UI grounding on macOS Calculator (computed 7x8=56 in the background via AXPress)" width="260" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/hero-showcase.png" alt="Antigravity Hands live showcase: Antigravity.app Sidecar Live Console, macOS Notes CJK + 78 Set-of-Marks capture in 4.47s, and 100% background AXPress Calculator" width="100%" />
   <br />
-  <sub>Real macOS capture: <code>7 × 8 = 56</code> executed 100% in the background via <code>AXPress</code> (zero focus steal), followed by Set-of-Marks (<code>annotate: true</code>) numbered grounding with screenshot-invisible HUD.</sub>
+  <sub>Real macOS captures: Antigravity.app native <b>Hands Live Console</b> Sidecar (left), single-script cold-launch &amp; CJK writing on Notes with 78 Set-of-Marks badges in <b>4.47s</b> (center), and 100% background zero-cursor-steal <code>AXPress</code> on Calculator in <b>2.86s</b> (right).</sub>
 </p>
 
 ---
 
-## Why Antigravity Hands?
+**`antigravity-hands`** is an open-source, native **Computer Use plugin, MCP server, and Antigravity Desktop App Sidecar** built specifically for **Google Antigravity** (`agy` CLI, **Antigravity Desktop App**, and **Antigravity IDE**).
 
-| Capability | Typical Screenshot MCP | Antigravity Hands (v0.6) |
-| :--- | :--- | :--- |
-| **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`) + native `repeat` bursting |
-| **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (AX/UIA tree `@e1` + auto native CJK/EN OCR `@m1`) + **Set-of-Marks** badges |
-| **Capture Speed** | Slow CLI temp PNGs (1.5MB+) | **In-memory macOS `ScreenCaptureKit`** + compact JPEG + blank/black-frame guard |
-| **Focus & Cursor** | Constantly hijacks your screen | **Background AX/UIA first**; 4-step smart un-minimize/reopen; automatic focus, cursor & clipboard restore |
-| **Chinese / CJK / IME** | Garbled keys or broken IME | **Lossless clipboard paste** with automatic binary clipboard backup & restore |
-| **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, **`Esc` stop**, mouse-takeover yield, `<1ms` `SIGUSR1` Stop hook |
-| **Antigravity.app Native** | Manual JSON wiring | Full **Antigravity Plugin + Aux Pane Sidecar (`Hands Live Console`)** with live viewport, SoM preview, timeline & one-click Stop |
+Instead of slow, cursor-hijacking screenshot loops, it combines **batched accessibility-tree control**, a **Codex `cua_repl`-inspired persistent JS sandbox (`hands_script`)**, **in-memory `ScreenCaptureKit` + offline CJK/English OCR**, **Set-of-Marks numbered grounding**, **lossless CJK clipboard input**, **screenshot-invisible HUD glow**, **one-click Emergency Stop**, and **zero-compile `npx` installation**.
 
----
+## One-Command Install
 
-## Codex-Style `hands_script` Example
-
-Instead of spending 10 LLM round-trips scrolling and guessing coordinates, Antigravity can drive an entire multi-step desktop workflow in **one `hands_script` call** (all guarded by password-field refusal, destructive-action blocking, HUD glow, and `Esc` abort):
-
-```js
-await hands.focus("WPS Office");
-await hands.doubleClick({ app: "WPS Office", ocr_text: "Quarterly_Deck.pptx" });
-await hands.waitFor({ app: "WPS Office", ocr_text: "/38", timeout_ms: 8000 });
-await hands.key("pagedown", { repeat: 29, delay_ms: 35 }); // native ~1s burst
-await hands.wait(250);
-const p30 = await hands.observe("WPS Office");
-return { title: p30.window_title, lines: p30.lines.slice(0, 10) };
-```
-
----
-
-## Quick Start
-
-### One-Command Install (macOS / Windows / Linux)
-
-Requires **Node.js 22+** — no Swift, .NET, or Rust toolchain needed. The installer automatically downloads the SHA-256-verified prebuilt native driver for your platform from GitHub Releases and installs a self-contained plugin into Antigravity (`agy` CLI, Desktop App, and IDE):
+Requires **Node.js 22+** — no Xcode, Swift, .NET, or Rust toolchain needed. The installer downloads the SHA-256-verified prebuilt native driver for your OS/arch (with automatic proxy-aware `curl` fallback) and installs a self-contained plugin + Sidecar into Antigravity:
 
 ```bash
 npx -y antigravity-hands install
 npx -y antigravity-hands doctor
 ```
 
-> Prefer a workspace-only install? Run `npx -y antigravity-hands install --workspace`.
+> Want a project-local install instead? Run `npx -y antigravity-hands install --workspace`.
+
+---
+
+## Real-World Benchmarks (Apple Silicon · macOS 15.8)
+
+| Real-World Task | Typical Screenshot MCP | Antigravity Hands (`v0.6.2`) |
+| :--- | :--- | :--- |
+| **Calculator `128 × 64 = 8192`** (8 presses + verify + SoM) | 8–10 LLM turns, hijacks cursor | **`2.86s`** in **1 script** · **100% background `AXPress`** (`11–31ms`/press, `0 px` cursor move) |
+| **macOS Notes AX Observe** (200 UI nodes) | Slow PNG + Vision LLM round-trip | **`552 ms`** via batched `AXUIElementCopyMultipleAttributeValues` (**5.4× faster** than serial AX) |
+| **Cold-launch `"Notes"` → `"备忘录"` + CJK Note + 78 SoM Marks** | Fails on localized OS names / IME garble | **`4.47s`** in **1 script** · zero shell fallback, lossless CJK paste |
+| **WPS Office 38-slide PPT → Jump to Slide 30 & Read Titles** | 10+ scroll/screenshot turns (~45s+) | **1 `hands_script` call** with native `pagedown` burst (`repeat: 29`) |
+
+---
+
+## Why Antigravity Hands?
+
+| Capability | Typical Screenshot MCP | Antigravity Hands (`v0.6`) |
+| :--- | :--- | :--- |
+| **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`) + native `repeat` bursting |
+| **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (batched AX/UIA `@e1` + auto offline CJK/EN OCR `@m1`) + **Set-of-Marks** badges |
+| **Capture Speed** | Slow CLI temp PNGs (1.5MB+) | **In-memory macOS `ScreenCaptureKit`** + compact JPEG + `<0.2ms` blank/black-frame guard |
+| **Focus & Localized Apps** | Hijacks screen; fails on Chinese OS | **Background AX/UIA first**; bilingual app matching (`Notes` ↔ `备忘录`); 4-step smart un-minimize/reopen |
+| **Chinese / CJK / IME** | Garbled keys or broken IME | **Lossless clipboard paste** with automatic binary clipboard backup & restore |
+| **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, **`Esc` stop**, mouse-takeover yield, `<1ms` `SIGUSR1` Stop hook |
+| **Antigravity.app Native** | Manual JSON wiring | Full **Antigravity Plugin + Aux Pane Sidecar (`Hands Live Console`)** with live SSE viewport, timeline & one-click Stop |
+
+---
+
+## Antigravity Desktop App Native Sidecar (`Hands Live Console`)
+
+When installed in **Antigravity Desktop App**, `antigravity-hands` registers a native right-hand Aux Pane Sidecar (`sidecar://antigravity-hands/hands_console/ui.html`) with zero external CDN dependencies:
+
+- **Live Viewport & Set-of-Marks Preview** streamed over SSE with pulsing click-target reticles
+- **Real-Time Action Timeline & KPIs** tracking Background AX (`BG AX`) vs Foreground (`UI`) vs `SCRIPT` vs `BLOCKED` latency
+- **Window Switcher** to inspect `[VISIBLE]` / `[MINIMIZED]` windows with one-click **Focus** and **Snap SoM**
+- **One-Click Emergency Stop / Resume** that signals active drivers (`SIGUSR1`) and halts running `hands_script` loops instantly
+
+You can also launch the Live Console standalone in any browser:
+
+```bash
+npx -y antigravity-hands sidecar --port 48120
+```
+
+---
+
+## Codex-Style `hands_script` Example
+
+Drive complex multi-step workflows in **one `hands_script` call** — every op remains guarded by password-field refusal, destructive-action gating, HUD glow, and `Esc` emergency stop:
+
+```js
+await hands.focus("Notes");                                   // bilingual cold-launch → 备忘录
+const obs = await hands.observe("备忘录");                     // 200 AX nodes in ~550ms
+await hands.key(["cmd", "n"]);
+await hands.type("Daily Launch Checklist\n1. Verify Live Console\n2. Ship v0.6.2");
+return await hands.screenshot({ app: "备忘录", annotate: true });
+```
 
 ### Grant macOS System Permissions
+
 Open **System Settings → Privacy & Security** and enable your host app (**Terminal / iTerm / Antigravity**):
 1. **Accessibility**
 2. **Screen & System Audio Recording**
@@ -67,32 +104,10 @@ Open **System Settings → Privacy & Security** and enable your host app (**Term
 Restart Antigravity / your terminal once after granting permissions, then try:
 
 ```text
-/antigravity-hands:computer-use Open Notes, create a note titled "Daily Plan", and add 3 items.
+/antigravity-hands:computer-use Open Calculator, compute 128 × 64 in the background without stealing focus, and capture a Set-of-Marks screenshot.
 ```
 
-Press **`Esc`** (or move your mouse sharply away) at any time to immediately halt automation and release all modifier keys.
-
-### Antigravity Desktop App Native Sidecar (`Hands Live Console`)
-In **Antigravity Desktop App**, `antigravity-hands` ships with a built-in right-hand Aux Pane Sidecar (**Hands Live Console**) featuring:
-- **Live Viewport & Set-of-Marks Preview** with pulsing click-target reticles streamed over SSE
-- **Real-Time Action Timeline** showing Background AX (`BG AX`) vs Foreground (`UI`) vs `SCRIPT` vs `BLOCKED` events with per-step latency
-- **Window Switcher** with one-click **Focus** (un-minimizes Dock windows) and **Snap SoM**
-- **One-Click Emergency Stop / Resume** + live driver/permission health diagnostics
-
-You can also launch the console standalone in any browser via `npx -y antigravity-hands sidecar --port 48120`.
-
-### Build from Source (Contributors)
-
-```bash
-git clone https://github.com/ye4wzp/antigravity-hands.git
-cd antigravity-hands
-
-npm install
-npm run build:all          # Builds TypeScript core + signed macOS Swift driver
-npm test                   # Runs unit, sandbox & MCP protocol tests
-node dist/cli.js install
-node dist/cli.js doctor
-```
+Press **`Esc`** (or move your mouse sharply away, or click **Stop · Esc** in Live Console) at any time to immediately halt automation and release all modifier keys.
 
 ---
 
@@ -101,10 +116,10 @@ node dist/cli.js doctor
 | Tool | Purpose |
 | :--- | :--- |
 | `hands_script` | **Codex-style persistent async JS sandbox** for loops, conditionals, and multi-step workflows |
-| `hands_observe` | Hybrid observer (`mode: "auto" \| "ax" \| "ocr" \| "both"`) merging `@e1` AX nodes + `@m1` offline OCR |
-| `hands_screenshot` | Silent window capture (fast compact JPEG) with `annotate: true` Set-of-Marks numbered badges |
-| `hands_list_windows` | Single-call compact `[VISIBLE]` + `[MINIMIZED / OTHER SPACE]` window listing |
-| `hands_focus_app` | Smart 4-step wake (unhide → activate → un-minimize → reopen/launch) returning fresh `window_id` & `bounds` |
+| `hands_observe` | Hybrid observer (`mode: "auto" \| "ax" \| "ocr" \| "both"`) merging batched `@e1` AX + `@m1` offline OCR |
+| `hands_screenshot` | Silent window capture (compact JPEG) with `annotate: true` Set-of-Marks numbered badges |
+| `hands_list_windows` | Single-call compact `[VISIBLE]` + `[MINIMIZED / OTHER SPACE]` listing with bilingual app filter |
+| `hands_focus_app` | Smart 4-step wake (bilingual launch → unhide → activate → un-minimize → reopen) returning `window_id` & `bounds` |
 | `hands_click` | Click / double-click / right-click by `@ref`, semantic `{label, role}`, `ocr_text`, or `(x, y)` |
 | `hands_type_text` | Lossless CJK/Unicode clipboard paste or background `AXSetValue` (blocks password fields) |
 | `hands_key` | Single key or shortcut chord with native `repeat` & `delay_ms` bursting |
@@ -117,20 +132,37 @@ node dist/cli.js doctor
 
 ## Platform Support Matrix
 
-| Platform | Driver | Status |
+| Platform | Prebuilt Binary | Driver Implementation |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon & Intel) | `drivers/macos` (Swift) | **v0.5 Complete** (In-memory `ScreenCaptureKit`, AX dedup + background `AXPress`/`AXSetValue`, Vision CJK OCR, SoM badges, lossless clipboard, smart un-minimize, blank-frame guard, native `repeat`, multi-monitor glow HUD + click pulse, `Esc`/mouse-yield, `SIGUSR1` Stop hook) |
-| **Windows** (x64 & ARM64) | `drivers/windows` (C# .NET 8) | **v0.5 Feature-Complete + CI Ready** (UIA tree + background `Invoke`/`Value`, `PrintWindow` + SoM badges, WinRT OCR, `SendInput` + native `repeat` + lossless clipboard, `WDA_EXCLUDEFROMCAPTURE` glow HUD, `WH_KEYBOARD_LL` `Esc` hook) |
-| **Linux** (X11 / Wayland) | `drivers/linux` (Rust) | **v0.5 Functional + CI Ready** (`wmctrl`/`xdotool` windows & native `repeat` input, lossless `xclip`/`wl-copy` clipboard, `import`/`scrot`/`grim` screenshots, `tesseract` CJK/EN OCR) |
+| **macOS** (Apple Silicon & Intel) | `macos-arm64` · `macos-x64` | `drivers/macos` (Swift) — In-memory `ScreenCaptureKit`, batched AX IPC + background `AXPress`/`AXSetValue`, bilingual app matching, Vision CJK OCR, SoM badges, lossless clipboard, smart un-minimize, blank-frame guard, native `repeat`, multi-monitor glow HUD + click pulse, `Esc`/mouse-yield, `SIGUSR1` Stop hook |
+| **Windows** (x64) | `windows.exe` | `drivers/windows` (C# .NET 8) — UIA tree + background `Invoke`/`Value`, `PrintWindow` + SoM badges, WinRT OCR, `SendInput` + native `repeat` + lossless clipboard, `WDA_EXCLUDEFROMCAPTURE` glow HUD, `WH_KEYBOARD_LL` `Esc` hook |
+| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux` (Rust) — `wmctrl`/`xdotool` windows & native `repeat` input, lossless `xclip`/`wl-copy` clipboard, `import`/`scrot`/`grim` screenshots, `tesseract` CJK/EN OCR |
 
 ---
 
-## Documentation & Contributing
+## Built-In Safety Guardrails
 
-- [Architecture Guide](./docs/ARCHITECTURE.md)
-- [Native Driver Protocol (v1.0)](./docs/DRIVER_PROTOCOL.md)
-- [Contributing Guide](./CONTRIBUTING.md)
+- **Password & Secure Fields**: Always refuses reading/typing into `AXSecureTextField` / `PasswordBox` and redacts values in snapshots.
+- **Credential Manager Blocklist**: Blocks `1Password`, `Keychain Access`, `Bitwarden`, `KeePassXC` by default.
+- **Destructive Action Gate**: Blocks Send / Delete / Empty Trash / Pay / Submit actions (English & Chinese) unless explicitly confirmed (`allow_destructive: true`).
+- **Instant Human Takeover**: Global `Esc` listener, mouse-takeover yield, Live Console one-click Stop, and `<1ms` `SIGUSR1` Stop hook cleanup.
 
-## License
+---
 
-[MIT](./LICENSE)
+## Build from Source (Contributors)
+
+```bash
+git clone https://github.com/ye4wzp/antigravity-hands.git
+cd antigravity-hands
+
+npm install
+npm run build:all          # Builds TypeScript core + signed macOS Swift driver
+npm test                   # Runs 20 unit, sandbox, sidecar & MCP protocol tests
+node dist/cli.js install
+node dist/cli.js doctor
+```
+
+## Documentation & License
+
+- [Architecture Guide](./docs/ARCHITECTURE.md) · [Native Driver Protocol (v1.0)](./docs/DRIVER_PROTOCOL.md) · [Contributing Guide](./CONTRIBUTING.md)
+- Licensed under [MIT](./LICENSE)

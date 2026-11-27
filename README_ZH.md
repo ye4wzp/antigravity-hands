@@ -1,70 +1,105 @@
-# Antigravity Hands（反重力之手）
-
-**为 Google Antigravity（反重力）打造的跨平台开源 Computer Use 插件与 MCP 服务，带来接近 Codex 的丝滑桌面操控体验。**
-
-[English](./README.md) | 简体中文 | [更新日志](./CHANGELOG.md)
-
-一套标准插件同时原生适配 **Antigravity 全形态**（`agy` CLI、Antigravity Desktop App、Antigravity IDE）与 **三大桌面平台**（macOS / Windows / Linux）。
+<div align="center">
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/plugin/assets/logo.svg" alt="Antigravity Hands Logo" width="76" />
+  <h1>Antigravity Hands（反重力之手）</h1>
+  <p><strong>为 Google Antigravity 打造的跨平台开源 Computer Use 插件、MCP 服务与桌面端原生 Sidecar 控制台，带来接近 Codex 的丝滑桌面操控体验。</strong></p>
+  <p>
+    <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/v/antigravity-hands?color=0ea5e9&label=npm" alt="npm version" /></a>
+    <a href="https://www.npmjs.com/package/antigravity-hands"><img src="https://img.shields.io/npm/dm/antigravity-hands?color=22c55e&label=downloads" alt="npm downloads" /></a>
+    <a href="https://github.com/ye4wzp/antigravity-hands/releases/latest"><img src="https://img.shields.io/github/v/release/ye4wzp/antigravity-hands?color=6366f1&label=release" alt="GitHub release" /></a>
+    <a href="https://github.com/ye4wzp/antigravity-hands/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ye4wzp/antigravity-hands/ci.yml?label=CI" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux-1e293b" alt="Platforms" />
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./docs/ARCHITECTURE.md">架构设计</a>
+  </p>
+</div>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/som-demo.png" alt="macOS 计算器后台无抢焦操作与 Set-of-Marks 编号叠图实测效果" width="260" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/hero-showcase.png" alt="Antigravity Hands 实机三联展示：Antigravity.app Live Console 控制台、macOS 备忘录 4.47 秒单脚本中文写入与 78 编号标注、计算器 100% 后台无抢焦 AXPress" width="100%" />
   <br />
-  <sub>实机演示：系统「计算器」在后台通过 <code>AXPress</code> 无抢焦算完 <code>7 × 8 = 56</code>（鼠标纹丝不动），随后生成的 Set-of-Marks（<code>annotate: true</code>）编号叠图，且蓝色 HUD 光晕对截屏完全隐身。</sub>
+  <sub>macOS 实机效果：左侧为 Antigravity.app 原生 <b>Hands Live Console</b> 侧边控制台；中间为单条 <code>hands_script</code> 冷启动备忘录 + 中文无损写入 + 78 个 Set-of-Marks 标注（全程 <b>4.47 秒</b>）；右侧为计算器 <code>128 × 64 = 8192</code> 全程 <b>100% 后台 AXPress</b>（鼠标 0 像素移动，总耗时 <b>2.86 秒</b>）。</sub>
 </p>
 
 ---
 
-## 核心特性（v0.6）
+一套标准插件原生打通 **Antigravity 全形态**（`agy` CLI、**Antigravity Desktop App**、**Antigravity IDE**）与 **三大桌面平台**（macOS ARM64/x64 · Windows x64 · Linux x64），并专门针对 **WPS Office / 微信 / 飞书 / 中文系统应用名 / 中文输入法** 做了深度适配。
 
-- **Antigravity.app 原生 Sidecar 实时控制台（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）直接打开离线零依赖的可视化控制台——实时 SSE 推送桌面画面与 Set-of-Marks 叠图、脉冲点击坐标指示器、每步耗时与后台占比时间线、窗口一键唤起/截图标注、以及**一键可视化急停（立即触发 `SIGUSR1` 隐藏 HUD 并中断正在运行的脚本循环）**。也可通过 `npx -y antigravity-hands sidecar --port 48120` 独立在浏览器打开。
-- **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：内置零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、FIFO 串行队列防竞态与 `max_ops` 保护；像「打开 WPS PPT → 连翻 30 页 → 读标题」一次脚本几秒跑完，不再一轮一轮盲试。
-- **三层混合感知（专治微信 / WPS / 飞书 / Electron）**：
-  1. 优先读系统无障碍树（`@e1..@eN`，不截屏、后台可读）；
-  2. 节点稀疏时自动触发**原生离线中英文 OCR**（macOS Apple Vision / Windows WinRT / Linux Tesseract），去重合并为可点击的 `@m1..@mN`；
-  3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，模型看号点击、零坐标换算。
-- **macOS 原生 `ScreenCaptureKit` 内存零落盘取帧**：直接内存拿 `CGImage`（保留 `screencapture -l` 自动兜底），搭配 0.2ms 全黑帧拦截（`window_not_visible`）与默认高效 JPEG 输出，速度翻倍、杜绝临时文件刷屏。
-- **四步智能唤起 & 原生高速连发**：`hands_focus_app` 完整支持 `unhide → activate → 取消 Dock 最小化 + AXRaise → 重开/启动主窗口` 并直接返回最新 `window_id`；`key`/`scroll` 原生支持 `repeat` 高速连发（每步校验 `Esc` 急停）。
-- **中文无损输入 & Codex 级人机共存**：
-  - 中文/Emoji 走「备份原剪贴板 → 写入 → 粘贴 → 还原」，告别输入法串键乱码；
-  - 被控窗口自动亮起**截屏不可见的蓝色呼吸光晕 + 悬浮状态条 + 点击涟漪**；
-  - 随时按 **`Esc`** 或大幅移动鼠标即刻急停，Antigravity `Stop` 钩子通过 `SIGUSR1` 毫秒级隐藏 HUD 并释放修饰键；默认拦截密码框、密码管理器与中英文破坏性按钮（发送/删除/支付等）。
+## 一键零编译安装
 
----
-
-## `hands_script` 代码示例
-
-```js
-await hands.focus("WPS Office");
-await hands.doubleClick({ app: "WPS Office", ocr_text: "OPC社区讲解_子非鱼讲解版.pptx" });
-await hands.waitFor({ app: "WPS Office", ocr_text: "/38", timeout_ms: 8000 });
-await hands.key("pagedown", { repeat: 29, delay_ms: 35 }); // 原生约 1 秒连翻完
-await hands.wait(250);
-const p30 = await hands.observe("WPS Office");
-return { title: p30.window_title, lines: p30.lines.slice(0, 10) };
-```
-
----
-
-## 快速开始
-
-### 一键零编译安装（macOS / Windows / Linux）
-
-仅需 **Node.js 22+**，无需本地安装 Swift / .NET / Rust 编译器。安装器会自动从 GitHub Releases 下载并做 **SHA-256 校验**的对应平台原生驱动，并把完整自包含插件安装到 `~/.gemini/config/plugins/antigravity-hands`（一次覆盖 `agy` CLI / Desktop App / IDE）：
+仅需 **Node.js 22+**，无需本地安装 Xcode / Swift / .NET / Rust 编译器。安装器会自动从 GitHub Releases 下载并严格校验 **SHA-256** 的预编译原生驱动（内置 `curl` 自动吃代理兜底，兼容 Clash / Shadowrocket 等代理环境），并将完整自包含插件与 Sidecar 安装到 `~/.gemini/config/plugins/antigravity-hands`：
 
 ```bash
 npx -y antigravity-hands install
 npx -y antigravity-hands doctor
 ```
 
-> 如仅需当前项目生效，可执行 `npx -y antigravity-hands install --workspace`。
+> 如仅需当前工作区生效，可执行 `npx -y antigravity-hands install --workspace`。
 
-在 **系统设置 → 隐私与安全性** 为宿主应用（**Terminal / iTerm / Antigravity**）开启 **辅助功能** 与 **录屏与系统录音** 权限，重启后即可在对话中直接输入：
+---
 
-```text
-/antigravity-hands:computer-use 打开系统「备忘录」，新建一条测试笔记并写入今天的 3 条待办。
+## 实机性能基准（Apple Silicon · macOS 15.8）
+
+| 实机任务 | 传统截图类 MCP | Antigravity Hands（`v0.6.2`） |
+| :--- | :--- | :--- |
+| **系统计算器 `128 × 64 = 8192`**（8 键 + 验算 + SoM） | 8–10 轮对话，全程抢占鼠标 | **`2.86 秒`** 单脚本一次完成 · **100% 后台 `AXPress`**（11–31ms/键，鼠标纹丝不动） |
+| **macOS 备忘录无障碍观测**（200 节点大窗口） | 截 PNG + 视觉模型来回解析 | **`552 ms`**（批量 `AXUIElementCopyMultipleAttributeValues` IPC，**提速 5.4 倍**） |
+| **英文名 `"Notes"` 冷启动「备忘录」+ 写中文 + 78 编号标注** | 中文系统找不到应用 / 输入法乱码 | **`4.47 秒`** 单脚本零报错直达，中英文应用名互通、中文无损粘贴 |
+| **WPS 38 页 PPT 翻到第 30 页并读取标题** | 10+ 轮滚屏截屏猜测（45 秒+） | **1 次 `hands_script` 几秒直达**（原生 `pagedown` 高速连发） |
+
+---
+
+## 核心特性（`v0.6`）
+
+- **Antigravity.app 原生 Sidecar 实时控制台（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开离线零依赖控制台——实时 SSE 推送桌面画面与 Set-of-Marks 叠图、脉冲点击坐标指示器、每步耗时与后台无抢焦占比时间线、窗口一键唤起/截图标注，以及**一键可视化急停（立即发 `SIGUSR1` 隐藏 HUD 并中止正在执行的脚本循环）**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
+- **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、FIFO 串行队列防竞态与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
+- **三层混合感知 + 5.4× 批量无障碍提速（专治微信 / WPS / 飞书 / Electron）**：
+  1. 优先通过批量 Mach IPC 读取系统无障碍树（`@e1..@eN`，后台可读、不截屏）；
+  2. 节点稀疏时自动触发**原生离线中英文 OCR**（Apple Vision / Windows WinRT / Linux Tesseract），去重合并为可点击的 `@m1..@mN`；
+  3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，看号点击零坐标换算。
+- **macOS `ScreenCaptureKit` 内存零落盘取帧 + 中英文应用名互通**：直接内存取帧（保留 `screencapture -l` 兜底）、0.2ms 黑屏帧拦截、支持 `"Notes"` ↔ `"备忘录"` / `"Calculator"` ↔ `"计算器"` / `"WeChat"` ↔ `"微信"` 等中英文双向冷启动与四步智能唤起。
+- **中文无损输入 & Codex 级安全护栏**：
+  - 中文/Emoji 走「备份原剪贴板 → 写入 → 粘贴 → 还原」，彻底告别输入法串键；
+  - 被控窗口自动亮起**截屏完全不可见的蓝色呼吸光晕 + 点击涟漪**；
+  - 默认拦截密码框、密码管理器（1Password / 钥匙串 / Bitwarden）与中英文高危按钮（发送/删除/支付等），按 **`Esc`** 或移动鼠标随时急停。
+
+---
+
+## `hands_script` 代码示例
+
+```js
+await hands.focus("Notes");                                       // 英文名直接冷启动中文「备忘录」
+const obs = await hands.observe("备忘录");                         // 200 节点批量 AX 观测 ~552ms
+await hands.key(["cmd", "n"]);
+await hands.type("v0.6.2 提速验收\n1. 中英文应用名零报错唤起\n2. 批量无障碍观测实测提速");
+return await hands.screenshot({ app: "备忘录", annotate: true });  // 实时同步 78 编号叠图到 Live Console
 ```
 
-### 从源码编译（开发者）
+### 开启 macOS 系统权限
+
+在 **系统设置 → 隐私与安全性** 为宿主应用（**Terminal / iTerm / Antigravity**）开启：
+1. **辅助功能**
+2. **录屏与系统录音**
+
+重启一次 Antigravity / 终端后即可在对话中直接输入：
+
+```text
+/antigravity-hands:computer-use 打开系统「计算器」，全程后台不抢鼠标算完 128 × 64，并把 Set-of-Marks 叠图同步到 Hands Live Console。
+```
+
+---
+
+## 平台支持矩阵
+
+| 平台 | 预编译驱动 | 底层驱动实现 |
+| :--- | :--- | :--- |
+| **macOS** (ARM64 / x64) | `macos-arm64` · `macos-x64` | `drivers/macos`（Swift）— `ScreenCaptureKit` 内存取帧、批量 AX IPC + 后台操作、中英文应用名互通、Vision 中英文 OCR、SoM 叠图、无损剪贴板、四步智能唤起、黑屏帧拦截、原生 `repeat`、多屏光晕 HUD + 点击涟漪、`Esc`/鼠标让权、`SIGUSR1` 实时钩子 |
+| **Windows** (x64) | `windows.exe` | `drivers/windows`（C# .NET 8）— UIA 树与后台 `Invoke`/`Value`、`PrintWindow` + SoM 叠图、WinRT OCR、`SendInput` 原生 `repeat` + 无损粘贴、`WDA_EXCLUDEFROMCAPTURE` 隐身光晕 HUD、`WH_KEYBOARD_LL` 全局 `Esc` |
+| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux`（Rust）— `wmctrl`/`xdotool` 窗口与原生 `repeat` 键鼠、无损 `xclip`/`wl-copy` 剪贴板、截屏与 `tesseract` 中英文 OCR |
+
+---
+
+## 从源码编译（开发者）
 
 ```bash
 git clone https://github.com/ye4wzp/antigravity-hands.git
@@ -72,29 +107,12 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # 编译 TypeScript 核心 + 签名 macOS Swift 原生驱动
-npm test                   # 运行单元测试、沙盒安全与 MCP 协议测试
+npm test                   # 运行 20 项单元测试、沙盒、Sidecar 与 MCP 协议测试
 node dist/cli.js install
 node dist/cli.js doctor
 ```
 
----
+## 文档与开源协议
 
-## 平台支持矩阵
-
-| 平台 | 底层驱动 | 状态 |
-| :--- | :--- | :--- |
-| **macOS** (ARM64 / x64) | `drivers/macos`（Swift） | **v0.5 完整版**（`ScreenCaptureKit` 内存取帧、AX 去重与后台操作、Vision 中英文 OCR、SoM 叠图、无损剪贴板、四步智能唤起、黑屏帧拦截、原生 `repeat`、多屏光晕 HUD + 点击涟漪、`Esc`/鼠标让权、`SIGUSR1` 实时钩子） |
-| **Windows** (x64 / ARM64) | `drivers/windows`（C# .NET 8） | **v0.5 全协议实现 + CI 就绪**（UIA 树与后台 `Invoke`/`Value`、`PrintWindow` + SoM 叠图、WinRT OCR、`SendInput` 原生 `repeat` + 无损粘贴、`WDA_EXCLUDEFROMCAPTURE` 隐身光晕 HUD、`WH_KEYBOARD_LL` 全局 `Esc`） |
-| **Linux** (X11 / Wayland) | `drivers/linux`（Rust） | **v0.5 实用版 + CI 就绪**（`wmctrl`/`xdotool` 窗口与原生 `repeat` 键鼠、无损 `xclip`/`wl-copy` 剪贴板、截屏与 `tesseract` 中英文 OCR） |
-
----
-
-## 文档与贡献
-
-- [系统架构设计](./docs/ARCHITECTURE.md)
-- [跨平台 Driver JSON-RPC 协议规范 (v1.0)](./docs/DRIVER_PROTOCOL.md)
-- [参与贡献指南](./CONTRIBUTING.md)
-
-## 开源协议
-
-[MIT](./LICENSE)
+- [系统架构设计](./docs/ARCHITECTURE.md) · [跨平台 Driver JSON-RPC 协议规范 (v1.0)](./docs/DRIVER_PROTOCOL.md) · [参与贡献指南](./CONTRIBUTING.md)
+- 基于 [MIT](./LICENSE) 协议开源
