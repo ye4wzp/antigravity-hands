@@ -94,7 +94,7 @@ internal sealed class WinHudController
         {
             Dock = System.Windows.Forms.DockStyle.Fill,
             ForeColor = Color.White,
-            Font = new Font("Segoe UI", 9.5f, FontStyle.Medium),
+            Font = new Font("Segoe UI", 9.5f, FontStyle.Regular),
             TextAlign = ContentAlignment.MiddleCenter,
             Text = "Antigravity Hands"
         };
