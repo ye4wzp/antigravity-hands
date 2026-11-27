@@ -158,4 +158,94 @@ describe("HandsScriptRunner (Codex-style persistent JS sandbox)", () => {
     assert.equal(res.error?.code, "policy_blocked");
     assert.match(res.error?.message ?? "", /max_ops/);
   });
+
+  it("exposes item bounds/center and supports regex, findBelow, findNear, and isNearBottom across VM realm", async () => {
+    const mockDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "focus_app") {
+          return {
+            ok: true,
+            app: "Google Chrome",
+            pid: 200,
+            window_id: 138,
+            title: "Settings",
+            bounds: { x: 0, y: 40, width: 1500, height: 860 },
+          } as T;
+        }
+        if (method === "ocr") {
+          return {
+            app: "Google Chrome",
+            window_id: 138,
+            lines: [
+              {
+                text: "编辑仓库基本设置和权限",
+                confidence: 0.99,
+                bounds: { x: 400, y: 140, width: 220, height: 22 },
+                center: { x: 510, y: 151 },
+              },
+              {
+                text: "社交预览",
+                confidence: 0.99,
+                bounds: { x: 400, y: 660, width: 90, height: 24 },
+                center: { x: 445, y: 672 },
+              },
+              {
+                text: "上传图片以自定义您的仓库社交媒体预览。",
+                confidence: 0.99,
+                bounds: { x: 400, y: 700, width: 320, height: 20 },
+                center: { x: 560, y: 710 },
+              },
+              {
+                text: "夕编辑",
+                confidence: 0.94,
+                bounds: { x: 400, y: 790, width: 64, height: 28 },
+                center: { x: 432, y: 804 },
+              },
+              {
+                text: "上传图片..",
+                confidence: 0.96,
+                bounds: { x: 400, y: 835, width: 90, height: 24 },
+                center: { x: 445, y: 847 },
+              },
+            ],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const safety = new SafetyPolicyEngine();
+    const engine = new HandsEngine(mockDriver, new SnapshotStore(), safety);
+    const runner = new HandsScriptRunner(mockDriver, engine, safety);
+
+    const res = await runner.run({
+      code: `
+        await hands.focus({ app: "Google Chrome", window_id: 138 });
+        const obs = await hands.observe({ app: "Google Chrome", window_id: 138, mode: "ocr" });
+        const editRef = obs.find(/Edit|编辑/i);
+        const uploadRef = obs.find("上传图片");
+        const belowEdit = obs.findBelow(/Social preview|社交预览/i, /Edit|编辑/i, { maxDy: 220 });
+        const nearUpload = obs.findNear(belowEdit, /Upload|上传图片/i, { maxDist: 100 });
+        const nearBottom = obs.isNearBottom(belowEdit);
+        return {
+          editRef,
+          uploadRef,
+          belowLabel: belowEdit?.label,
+          belowBounds: belowEdit?.bounds,
+          nearUploadLabel: nearUpload?.label,
+          nearBottom,
+        };
+      `,
+    });
+
+    assert.equal(res.ok, true);
+    const val = res.value as Record<string, unknown>;
+    assert.equal(val.editRef, "@m4");
+    assert.equal(val.uploadRef, "@m5");
+    assert.equal(val.belowLabel, "夕编辑");
+    assert.deepEqual(val.belowBounds, { x: 400, y: 790, width: 64, height: 28 });
+    assert.equal(val.nearUploadLabel, "上传图片..");
+    assert.equal(val.nearBottom, true);
+  });
 });

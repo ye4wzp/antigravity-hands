@@ -172,11 +172,15 @@ export class SnapshotStore {
       return true;
     };
 
-    return (
-      snapshot.nodes.find((n) => matches(n, true)) ??
-      snapshot.nodes.find((n) => matches(n, false)) ??
-      null
-    );
+    const exactHit = snapshot.nodes.find((n) => matches(n, true));
+    if (exactHit) return exactHit;
+
+    const partialHits = snapshot.nodes.filter((n) => matches(n, false));
+    if (partialHits.length === 0) return null;
+    if (wantLabel && partialHits.length > 1) {
+      partialHits.sort((a, b) => a.label.trim().length - b.label.trim().length);
+    }
+    return partialHits[0] ?? null;
   }
 
   public static formatCompact(snapshot: StoredSnapshot): string {

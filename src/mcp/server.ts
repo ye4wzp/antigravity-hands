@@ -133,7 +133,8 @@ const TOOL_DEFINITIONS: ToolDef[] = [
         window_id: { type: "number" },
         label: { type: "string" },
         role: { type: "string" },
-        ocr_text: { type: "string", description: "Find & click visible text via native OCR." },
+        ocr_text: { type: "string", description: "Find & click visible text via native OCR (auto-ranks short button labels over long paragraphs and tolerates icon prefixes)." },
+        exclude_text: { type: "string", description: "Optional substring to exclude when matching ocr_text (e.g. skip a long description line)." },
         x: { type: "number" },
         y: { type: "number" },
         button: { type: "string", enum: ["left", "right"], description: "Mouse button (default 'left')." },
@@ -489,6 +490,7 @@ export class HandsMcpServer {
             label: args.label as string | undefined,
             role: args.role as string | undefined,
             ocr_text: args.ocr_text as string | undefined,
+            exclude_text: args.exclude_text as string | undefined,
             x: args.x as number | undefined,
             y: args.y as number | undefined,
             button:

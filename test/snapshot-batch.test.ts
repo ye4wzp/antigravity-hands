@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { HandsEngine, formatWindowsCompact } from "../src/engine/batch.js";
+import { pickBestOcrLine, stripOcrIconNoise } from "../src/engine/matcher.js";
 import { SnapshotStore } from "../src/engine/snapshot.js";
 import { SafetyPolicyEngine } from "../src/safety/policy.js";
 import {
@@ -311,5 +312,46 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
     assert.match(text, /\[VISIBLE\]/);
     assert.match(text, /\[MINIMIZED \/ OTHER SPACE\]/);
     assert.match(text, /#2 \| WPS Office/);
+  });
+
+  it("ranks icon-prefixed and short OCR button labels ahead of long description paragraphs", () => {
+    assert.equal(stripOcrIconNoise("/ Edit"), "Edit");
+    assert.equal(stripOcrIconNoise("夕编辑"), "编辑");
+    assert.equal(stripOcrIconNoise("上传图片.."), "上传图片");
+    assert.equal(stripOcrIconNoise("+"), "+");
+
+    const lines = [
+      {
+        text: "上传图片以自定义您的仓库社交媒体预览。",
+        confidence: 0.99,
+        bounds: { x: 400, y: 500, width: 320, height: 20 },
+        center: { x: 560, y: 510 },
+      },
+      {
+        text: "Edit repository metadata and description",
+        confidence: 0.99,
+        bounds: { x: 400, y: 300, width: 260, height: 20 },
+        center: { x: 530, y: 310 },
+      },
+      {
+        text: "/ Edit",
+        confidence: 0.92,
+        bounds: { x: 400, y: 560, width: 52, height: 26 },
+        center: { x: 426, y: 573 },
+      },
+      {
+        text: "上传图片..",
+        confidence: 0.95,
+        bounds: { x: 400, y: 600, width: 88, height: 24 },
+        center: { x: 444, y: 612 },
+      },
+    ];
+
+    assert.equal(pickBestOcrLine(lines, "Edit")?.text, "/ Edit");
+    assert.equal(pickBestOcrLine(lines, "上传图片")?.text, "上传图片..");
+    assert.equal(
+      pickBestOcrLine(lines, "上传图片", { exclude: ".." })?.text,
+      "上传图片以自定义您的仓库社交媒体预览。"
+    );
   });
 });

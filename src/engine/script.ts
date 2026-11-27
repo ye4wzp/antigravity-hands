@@ -11,6 +11,14 @@ import {
   type WindowInfo,
 } from "../types.js";
 import { HandsEngine } from "./batch.js";
+import {
+  findBestItem,
+  findItemBelow,
+  findItemNear,
+  isItemNearBottom,
+  type MatchOptions,
+  type ObserveItem,
+} from "./matcher.js";
 import { SafetyPolicyEngine } from "../safety/policy.js";
 import { TelemetryStore } from "../sidecar/telemetry.js";
 
@@ -205,12 +213,21 @@ export class HandsScriptRunner {
             cleanLines.push(t);
           }
         }
-        const items = res.nodes.map((n) => ({
-          ref: n.ref,
-          role: n.role,
-          label: n.label,
-          value: n.value ?? null,
-        }));
+        const items: ObserveItem[] = res.nodes.map((n) => {
+          const x = Math.round(n.bounds.x);
+          const y = Math.round(n.bounds.y);
+          const width = Math.round(n.bounds.width);
+          const height = Math.round(n.bounds.height);
+          return {
+            ref: n.ref,
+            role: n.role,
+            label: n.label,
+            value: n.value ?? null,
+            bounds: { x, y, width, height },
+            center: { x: Math.round(x + width / 2), y: Math.round(y + height / 2) },
+          };
+        });
+        const winBounds = res.window_bounds ?? this.activeHudBounds;
         return {
           __hands_observe: true,
           snapshot_id: res.snapshot_id,
@@ -218,25 +235,38 @@ export class HandsScriptRunner {
           app: res.app,
           window_id: res.window_id,
           window_title: res.window_title,
-          window_bounds: res.window_bounds,
+          window_bounds: winBounds,
           ax_count: res.ax_count,
           ocr_count: res.ocr_count,
           lines: cleanLines,
           items,
           text: res.compact,
-          find: (needle: string): string | null => {
-            const low = needle.toLowerCase();
-            const hit = items.find(
-              (it) =>
-                it.label.toLowerCase().includes(low) ||
-                (it.value ?? "").toLowerCase().includes(low)
-            );
+          find: (needle: string | RegExp, opts?: MatchOptions): string | null => {
+            const hit = findBestItem(items, needle, opts);
             if (hit) return hit.ref;
-            const line = rawLines.find(
-              (l) => (l.startsWith("@e") || l.startsWith("@m")) && l.toLowerCase().includes(low)
-            );
-            return line ? (line.split(" ")[0] ?? null) : null;
+            if (typeof needle === "string") {
+              const low = needle.toLowerCase();
+              const line = rawLines.find(
+                (l) => (l.startsWith("@e") || l.startsWith("@m")) && l.toLowerCase().includes(low)
+              );
+              return line ? (line.split(" ")[0] ?? null) : null;
+            }
+            return null;
           },
+          findItem: (needle: string | RegExp, opts?: MatchOptions): ObserveItem | null =>
+            findBestItem(items, needle, opts),
+          findBelow: (
+            anchor: string | RegExp | ObserveItem,
+            needle: string | RegExp,
+            opts?: MatchOptions & { maxDy?: number; maxDx?: number }
+          ): ObserveItem | null => findItemBelow(items, anchor, needle, opts),
+          findNear: (
+            anchor: string | RegExp | ObserveItem,
+            needle: string | RegExp,
+            opts?: MatchOptions & { maxDist?: number }
+          ): ObserveItem | null => findItemNear(items, anchor, needle, opts),
+          isNearBottom: (refOrItem: string | ObserveItem, marginRatio = 0.16): boolean =>
+            isItemNearBottom(items, refOrItem, winBounds, marginRatio),
           includes: (needle: string): boolean =>
             res.compact.toLowerCase().includes(needle.toLowerCase()),
         };

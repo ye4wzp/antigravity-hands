@@ -18,6 +18,7 @@ import {
 } from "../types.js";
 import { SafetyPolicyEngine } from "../safety/policy.js";
 import { TelemetryStore } from "../sidecar/telemetry.js";
+import { pickBestOcrLine } from "./matcher.js";
 import { SnapshotStore } from "./snapshot.js";
 
 function sleep(ms: number): Promise<void> {
@@ -374,6 +375,7 @@ export class HandsEngine {
     label?: string;
     role?: string;
     ocr_text?: string;
+    exclude_text?: string;
     x?: number;
     y?: number;
     button?: "left" | "right";
@@ -395,10 +397,9 @@ export class HandsEngine {
         window_id: params.window_id,
         languages: ["zh-Hans", "zh-Hant", "en-US"],
       });
-      const needle = params.ocr_text.trim().toLowerCase();
-      const hit =
-        ocr.lines.find((l) => l.text.trim().toLowerCase() === needle) ??
-        ocr.lines.find((l) => l.text.toLowerCase().includes(needle));
+      const hit = pickBestOcrLine(ocr.lines, params.ocr_text, {
+        exclude: params.exclude_text,
+      });
       if (!hit) {
         throw new HandsError({
           code: "element_not_found",
@@ -774,8 +775,7 @@ export class HandsEngine {
           window_id: params.window_id,
           languages: ["zh-Hans", "zh-Hant", "en-US"],
         });
-        const needle = params.ocr_text.toLowerCase();
-        const hit = ocr.lines.find((l) => l.text.toLowerCase().includes(needle));
+        const hit = pickBestOcrLine(ocr.lines, params.ocr_text);
         if (hit) {
           return {
             matched: true,
