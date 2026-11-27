@@ -51,6 +51,11 @@ export interface TelemetryDriverInfo {
   capabilities: string[];
 }
 
+export interface RuntimePolicyState {
+  read_only: boolean;
+  temp_allowed_apps: string[];
+}
+
 export interface TelemetryState {
   version: number;
   updated_at: string;
@@ -61,6 +66,7 @@ export interface TelemetryState {
   current_window_id: number | null;
   emergency_stopped: boolean;
   emergency_reason: string | null;
+  runtime_policy: RuntimePolicyState;
   driver_info: TelemetryDriverInfo | null;
   stats: {
     total_ops: number;
@@ -69,10 +75,12 @@ export interface TelemetryState {
     scripts_run: number;
   };
   latest_frame: TelemetryFrameMeta | null;
+  frame_history: TelemetryFrameMeta[];
   events: TelemetryEvent[];
 }
 
 const MAX_EVENTS = 80;
+const MAX_FRAME_HISTORY = 12;
 
 export function getDefaultTelemetryDir(): string {
   const override = process.env.ANTIGRAVITY_HANDS_TELEMETRY_DIR?.trim();
@@ -91,6 +99,10 @@ function createEmptyState(): TelemetryState {
     current_window_id: null,
     emergency_stopped: false,
     emergency_reason: null,
+    runtime_policy: {
+      read_only: false,
+      temp_allowed_apps: [],
+    },
     driver_info: null,
     stats: {
       total_ops: 0,
@@ -99,6 +111,7 @@ function createEmptyState(): TelemetryState {
       scripts_run: 0,
     },
     latest_frame: null,
+    frame_history: [],
     events: [],
   };
 }
@@ -118,10 +131,15 @@ function atomicWrite(filePath: string, data: string | Buffer): void {
   }
 }
 
+function isSafeFrameId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{3,64}$/.test(id);
+}
+
 export class TelemetryStore {
   public readonly dir: string;
   public readonly statePath: string;
   public readonly framePath: string;
+  public readonly framesDir: string;
   public readonly enabled: boolean;
 
   constructor(options?: { dir?: string; enabled?: boolean }) {
@@ -131,6 +149,7 @@ export class TelemetryStore {
     this.dir = options?.dir ?? getDefaultTelemetryDir();
     this.statePath = path.join(this.dir, "state.json");
     this.framePath = path.join(this.dir, "latest-frame.bin");
+    this.framesDir = path.join(this.dir, "frames");
   }
 
   public readState(): TelemetryState {
@@ -143,13 +162,25 @@ export class TelemetryStore {
       if (!raw.trim()) return createEmptyState();
       const parsed = JSON.parse(raw) as Partial<TelemetryState>;
       const base = createEmptyState();
+      const history = Array.isArray(parsed.frame_history)
+        ? parsed.frame_history.slice(-MAX_FRAME_HISTORY)
+        : parsed.latest_frame
+          ? [parsed.latest_frame]
+          : [];
       return {
         ...base,
         ...parsed,
+        runtime_policy: {
+          read_only: Boolean(parsed.runtime_policy?.read_only),
+          temp_allowed_apps: Array.isArray(parsed.runtime_policy?.temp_allowed_apps)
+            ? parsed.runtime_policy!.temp_allowed_apps.filter((a) => typeof a === "string" && a.trim().length > 0)
+            : [],
+        },
         stats: {
           ...base.stats,
           ...(parsed.stats ?? {}),
         },
+        frame_history: history,
         events: Array.isArray(parsed.events) ? parsed.events.slice(-MAX_EVENTS) : [],
       };
     } catch {
@@ -157,14 +188,25 @@ export class TelemetryStore {
     }
   }
 
-  public readFrame(): { buffer: Buffer; mimeType: string } | null {
+  public readFrame(frameId?: string): { buffer: Buffer; mimeType: string } | null {
     if (!this.enabled) return null;
     try {
-      if (!fs.existsSync(this.framePath)) return null;
       const state = this.readState();
-      const buffer = fs.readFileSync(this.framePath);
-      const mimeType = state.latest_frame?.mime_type ?? "image/jpeg";
-      return { buffer, mimeType };
+      if (frameId && isSafeFrameId(frameId)) {
+        const histFile = path.join(this.framesDir, `${frameId}.bin`);
+        if (fs.existsSync(histFile)) {
+          const meta = state.frame_history.find((f) => f.id === frameId);
+          return {
+            buffer: fs.readFileSync(histFile),
+            mimeType: meta?.mime_type ?? "image/jpeg",
+          };
+        }
+      }
+      if (!fs.existsSync(this.framePath)) return null;
+      return {
+        buffer: fs.readFileSync(this.framePath),
+        mimeType: state.latest_frame?.mime_type ?? "image/jpeg",
+      };
     } catch {
       return null;
     }
@@ -178,6 +220,9 @@ export class TelemetryStore {
     state.updated_at = new Date().toISOString();
     if (state.events.length > MAX_EVENTS) {
       state.events = state.events.slice(-MAX_EVENTS);
+    }
+    if (state.frame_history.length > MAX_FRAME_HISTORY) {
+      state.frame_history = state.frame_history.slice(-MAX_FRAME_HISTORY);
     }
     try {
       atomicWrite(this.statePath, JSON.stringify(state, null, 2));
@@ -242,6 +287,58 @@ export class TelemetryStore {
     return this.readState().emergency_stopped;
   }
 
+  public isReadOnlyMode(): boolean {
+    if (!this.enabled) return false;
+    return this.readState().runtime_policy.read_only;
+  }
+
+  public getTempAllowedApps(): string[] {
+    if (!this.enabled) return [];
+    return this.readState().runtime_policy.temp_allowed_apps;
+  }
+
+  public updateRuntimePolicy(patch: {
+    read_only?: boolean;
+    add_allowed_app?: string;
+    remove_allowed_app?: string;
+  }): TelemetryState {
+    return this.update((s) => {
+      const notes: string[] = [];
+      if (typeof patch.read_only === "boolean" && patch.read_only !== s.runtime_policy.read_only) {
+        s.runtime_policy.read_only = patch.read_only;
+        notes.push(patch.read_only ? "Read-Only Observe Mode ENABLED" : "Read-Only Observe Mode disabled");
+      }
+      if (typeof patch.add_allowed_app === "string") {
+        const cleaned = patch.add_allowed_app.trim();
+        if (cleaned && !s.runtime_policy.temp_allowed_apps.some((a) => a.toLowerCase() === cleaned.toLowerCase())) {
+          s.runtime_policy.temp_allowed_apps.push(cleaned);
+          notes.push(`Allowlisted app: ${cleaned}`);
+        }
+      }
+      if (typeof patch.remove_allowed_app === "string") {
+        const target = patch.remove_allowed_app.trim().toLowerCase();
+        const before = s.runtime_policy.temp_allowed_apps.length;
+        s.runtime_policy.temp_allowed_apps = s.runtime_policy.temp_allowed_apps.filter(
+          (a) => a.toLowerCase() !== target
+        );
+        if (s.runtime_policy.temp_allowed_apps.length !== before) {
+          notes.push(`Removed allowlisted app: ${patch.remove_allowed_app.trim()}`);
+        }
+      }
+      if (notes.length > 0) {
+        s.events.push({
+          id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: new Date().toISOString(),
+          tool: "policy_update",
+          mode: "system",
+          app: s.current_app,
+          summary: notes.join(" · "),
+          ok: true,
+        });
+      }
+    });
+  }
+
   public recordEvent(
     input: Omit<TelemetryEvent, "id" | "ts"> & {
       window_id?: number | null;
@@ -285,6 +382,12 @@ export class TelemetryStore {
           ...s.latest_frame,
           click_point: input.click_point,
         };
+        if (s.frame_history.length > 0) {
+          const lastIdx = s.frame_history.length - 1;
+          if (s.frame_history[lastIdx]!.id === s.latest_frame.id) {
+            s.frame_history[lastIdx] = { ...s.latest_frame };
+          }
+        }
       }
       if (input.error_code === "emergency_stop") {
         s.emergency_stopped = true;
@@ -302,26 +405,54 @@ export class TelemetryStore {
     if (!this.enabled) return null;
     try {
       const buf = Buffer.from(dataBase64, "base64");
+      const frameId = `fr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       atomicWrite(this.framePath, buf);
+      atomicWrite(path.join(this.framesDir, `${frameId}.bin`), buf);
+
       const frameMeta: TelemetryFrameMeta = {
         ...meta,
-        id: `fr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: frameId,
         ts: new Date().toISOString(),
       };
-      this.update((s) => {
+      const updated = this.update((s) => {
         s.latest_frame = frameMeta;
+        s.frame_history.push(frameMeta);
+        if (s.frame_history.length > MAX_FRAME_HISTORY) {
+          s.frame_history = s.frame_history.slice(-MAX_FRAME_HISTORY);
+        }
         if (meta.app) s.current_app = meta.app;
         if (meta.window_title) s.current_window_title = meta.window_title;
       });
+      this.pruneOldFrameFiles(updated.frame_history);
       return frameMeta;
     } catch {
       return null;
     }
   }
 
+  private pruneOldFrameFiles(kept: TelemetryFrameMeta[]): void {
+    try {
+      if (!fs.existsSync(this.framesDir)) return;
+      const keepSet = new Set(kept.map((f) => `${f.id}.bin`));
+      for (const name of fs.readdirSync(this.framesDir)) {
+        if (!keepSet.has(name)) {
+          fs.rmSync(path.join(this.framesDir, name), { force: true });
+        }
+      }
+    } catch {
+      // ignore pruning errors
+    }
+  }
+
   public clearHistory(): TelemetryState {
+    try {
+      fs.rmSync(this.framesDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
     return this.update((s) => {
       s.events = [];
+      s.frame_history = s.latest_frame ? [s.latest_frame] : [];
       s.stats = {
         total_ops: 0,
         background_ops: 0,

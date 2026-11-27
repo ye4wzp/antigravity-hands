@@ -177,6 +177,70 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
       });
       assert.equal(okRun.ok, true);
       assert.equal(okRun.value, "resumed-ok");
+
+      // 6. Frame history scrubber serves multiple distinct historical frames
+      const cap2Res = await fetch(`${url}/api/capture`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Token": "secret-sidecar-token",
+        },
+        body: JSON.stringify({ app: "Calculator", annotate: false }),
+      });
+      assert.equal(cap2Res.status, 200);
+      const stateAfter2 = (await (await fetch(`${url}/api/state`)).json()) as {
+        state: { frame_history: Array<{ id: string; app: string }> };
+      };
+      assert.equal(stateAfter2.state.frame_history.length, 2);
+      const firstId = stateAfter2.state.frame_history[0]!.id;
+      const replayRes = await fetch(`${url}/api/frame?id=${encodeURIComponent(firstId)}`);
+      assert.equal(replayRes.status, 200);
+
+      // 7. Live Read-Only Observe Mode blocks mutating scripts while allowing observe/screenshot
+      const roOn = await fetch(`${url}/api/policy`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Token": "secret-sidecar-token",
+        },
+        body: JSON.stringify({ read_only: true }),
+      });
+      assert.equal(roOn.status, 200);
+
+      const blockedFocus = await runner.run({
+        code: `await hands.focus("Notes"); return "blocked";`,
+      });
+      assert.equal(blockedFocus.ok, false);
+      assert.equal(blockedFocus.error?.code, "policy_blocked");
+
+      const allowedShot = await runner.run({
+        code: `const s = await hands.screenshot("Notes"); return s.width;`,
+      });
+      assert.equal(allowedShot.ok, true);
+      assert.equal(allowedShot.value, 900);
+
+      // 8. App Scope Lock restricts automation to explicitly locked apps
+      const scopeRes = await fetch(`${url}/api/policy`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Token": "secret-sidecar-token",
+        },
+        body: JSON.stringify({ read_only: false, add_allowed_app: "Notes" }),
+      });
+      assert.equal(scopeRes.status, 200);
+
+      const blockedOther = await runner.run({
+        code: `await hands.focus("WeChat"); return "nope";`,
+      });
+      assert.equal(blockedOther.ok, false);
+      assert.equal(blockedOther.error?.code, "policy_blocked");
+
+      const allowedNotes = await runner.run({
+        code: `await hands.focus("Notes"); return "notes-ok";`,
+      });
+      assert.equal(allowedNotes.ok, true);
+      assert.equal(allowedNotes.value, "notes-ok");
     } finally {
       await sidecar.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });

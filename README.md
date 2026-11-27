@@ -70,10 +70,14 @@ npx -y antigravity-hands doctor
 
 When installed in **Antigravity Desktop App**, `antigravity-hands` registers a native right-hand Aux Pane Sidecar (`sidecar://antigravity-hands/hands_console/ui.html`) with zero external CDN dependencies:
 
-- **Live Viewport & Set-of-Marks Preview** streamed over SSE with pulsing click-target reticles
-- **Real-Time Action Timeline & KPIs** tracking Background AX (`BG AX`) vs Foreground (`UI`) vs `SCRIPT` vs `BLOCKED` latency
-- **Window Switcher** to inspect `[VISIBLE]` / `[MINIMIZED]` windows with one-click **Focus** and **Snap SoM**
-- **One-Click Emergency Stop / Resume** that signals active drivers (`SIGUSR1`) and halts running `hands_script` loops instantly
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7 animated walkthrough showing cold-launch, 552ms batched AX observe, 78 Set-of-Marks capture, 100% background AXPress, and Live Console Cockpit" width="92%" />
+</p>
+
+- **Live Viewport & 12-Frame History Scrubber**: Stream live screenshots & Set-of-Marks overlays over SSE with pulsing click-target reticles, and scrub back through the last 12 frames anytime
+- **Live Safety Cockpit**: Toggle **Read-Only Observe Mode** (blocks all clicks/typing/hotkeys while allowing observation) and **App Scope Lock** (restrict automation strictly to selected apps) in real time
+- **Real-Time Action Timeline & Window Switcher**: Track Background AX (`BG AX`) vs Foreground (`UI`) vs `SCRIPT` latency, and Focus or Snap SoM any `[VISIBLE]` / `[MINIMIZED]` window
+- **One-Click Emergency Stop / Resume**: Signals active drivers (`SIGUSR1`) and halts running `hands_script` loops in `<1ms`
 
 You can also launch the Live Console standalone in any browser:
 
@@ -134,9 +138,9 @@ Press **`Esc`** (or move your mouse sharply away, or click **Stop · Esc** in Li
 
 | Platform | Prebuilt Binary | Driver Implementation |
 | :--- | :--- | :--- |
-| **macOS** (Apple Silicon & Intel) | `macos-arm64` · `macos-x64` | `drivers/macos` (Swift) — In-memory `ScreenCaptureKit`, batched AX IPC + background `AXPress`/`AXSetValue`, bilingual app matching, Vision CJK OCR, SoM badges, lossless clipboard, smart un-minimize, blank-frame guard, native `repeat`, multi-monitor glow HUD + click pulse, `Esc`/mouse-yield, `SIGUSR1` Stop hook |
-| **Windows** (x64) | `windows.exe` | `drivers/windows` (C# .NET 8) — UIA tree + background `Invoke`/`Value`, `PrintWindow` + SoM badges, WinRT OCR, `SendInput` + native `repeat` + lossless clipboard, `WDA_EXCLUDEFROMCAPTURE` glow HUD, `WH_KEYBOARD_LL` `Esc` hook |
-| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux` (Rust) — `wmctrl`/`xdotool` windows & native `repeat` input, lossless `xclip`/`wl-copy` clipboard, `import`/`scrot`/`grim` screenshots, `tesseract` CJK/EN OCR |
+| **macOS** (Apple Silicon & Intel) | `macos-arm64` · `macos-x64` | `drivers/macos` (Swift) — In-memory `ScreenCaptureKit` with multi-monitor mixed-DPI scaling, batched AX IPC + background `AXPress`/`AXSetValue`, bilingual app matching, Vision CJK OCR, SoM badges, lossless clipboard, smart un-minimize, blank-frame guard, native `repeat`, monitor-aware glow HUD + click pulse, `Esc`/mouse-yield, `SIGUSR1` Stop hook |
+| **Windows** (x64) | `windows.exe` | `drivers/windows` (C# .NET 8, compressed single-file) — UIA tree + background `Invoke`/`Value`, `PrintWindow` + SoM badges, WinRT OCR, `SendInput` + native `repeat` + lossless clipboard, `WDA_EXCLUDEFROMCAPTURE` glow HUD, `WH_KEYBOARD_LL` `Esc` hook |
+| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux` (Rust) — X11 (`wmctrl`/`xdotool`/`xclip`/`import`) + Wayland (`hyprctl`/`swaymsg`/`wtype`/`ydotool`/`wl-copy`/`grim` with PNG bounds) + optional AT-SPI2 AX bridge + `tesseract` CJK/EN OCR |
 
 ---
 

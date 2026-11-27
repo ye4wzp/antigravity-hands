@@ -1,0 +1,23 @@
+name: Publish npm
+
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-npm:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_NPM_OIDC == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm --version && npm install
+      - name: Publish to npm via Trusted Publishing (OIDC + Provenance)
+        run: npm publish --provenance --access public

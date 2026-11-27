@@ -109,6 +109,33 @@ enum CaptureAndOCR {
         )
     }
 
+    /// Finds the exact backingScaleFactor of the display containing a CGWindow frame
+    /// (handles multi-monitor setups with mixed Retina 2x + external 1x DPI and negative coordinates).
+    private static func backingScale(forCGRect rect: CGRect) -> CGFloat {
+        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
+        let centerX = rect.midX
+        let cocoaCenterY = primaryHeight - rect.midY
+        let centerPt = NSPoint(x: centerX, y: cocoaCenterY)
+
+        if let hit = NSScreen.screens.first(where: { $0.frame.contains(centerPt) }) {
+            return max(1.0, hit.backingScaleFactor)
+        }
+        let cocoaRect = NSRect(
+            x: rect.origin.x,
+            y: primaryHeight - (rect.origin.y + rect.size.height),
+            width: rect.size.width,
+            height: rect.size.height
+        )
+        if let overlap = NSScreen.screens.max(by: { a, b in
+            let ia = a.frame.intersection(cocoaRect)
+            let ib = b.frame.intersection(cocoaRect)
+            return (ia.width * ia.height) < (ib.width * ib.height)
+        }), !overlap.frame.intersection(cocoaRect).isEmpty {
+            return max(1.0, overlap.backingScaleFactor)
+        }
+        return max(1.0, NSScreen.screens.first?.backingScaleFactor ?? 2.0)
+    }
+
     private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO) -> CGImage? {
         guard #available(macOS 14.0, *) else { return nil }
 
@@ -131,9 +158,9 @@ enum CaptureAndOCR {
                         return
                     }
                     filter = SCContentFilter(desktopIndependentWindow: scWin)
-                    let scale = Int(max(1.0, NSScreen.main?.backingScaleFactor ?? 2.0))
-                    targetWidth = max(1, Int(scWin.frame.width.rounded()) * scale)
-                    targetHeight = max(1, Int(scWin.frame.height.rounded()) * scale)
+                    let scale = backingScale(forCGRect: scWin.frame)
+                    targetWidth = max(1, Int((scWin.frame.width * scale).rounded()))
+                    targetHeight = max(1, Int((scWin.frame.height * scale).rounded()))
                 } else {
                     guard let display = content.displays.first else { return }
                     filter = SCContentFilter(display: display, excludingWindows: [])

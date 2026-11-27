@@ -463,7 +463,8 @@ export class HandsSidecarServer {
     }
 
     if (method === "GET" && pathname === "/api/frame") {
-      const frame = this.telemetry.readFrame();
+      const frameId = url.searchParams.get("id") || undefined;
+      const frame = this.telemetry.readFrame(frameId);
       if (!frame) {
         this.sendJson(res, { error: "No frame captured yet" }, 404);
         return;
@@ -474,6 +475,20 @@ export class HandsSidecarServer {
         "Content-Length": frame.buffer.length,
       });
       res.end(frame.buffer);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/policy") {
+      const body = await readJsonBody(req);
+      const state = this.telemetry.updateRuntimePolicy({
+        read_only: typeof body.read_only === "boolean" ? body.read_only : undefined,
+        add_allowed_app:
+          typeof body.add_allowed_app === "string" ? body.add_allowed_app : undefined,
+        remove_allowed_app:
+          typeof body.remove_allowed_app === "string" ? body.remove_allowed_app : undefined,
+      });
+      this.broadcastNow(state);
+      this.sendJson(res, { ok: true, state });
       return;
     }
 

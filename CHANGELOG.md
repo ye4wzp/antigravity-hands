@@ -2,6 +2,14 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.7.0] - 2026-11-27
+- **Hands Live Console Cockpit Upgrade**: Added a 12-frame **Frame History Scrubber** (`GET /api/frame?id=...`) to replay past screenshots & click target reticles, plus live **Read-Only Observe Mode** and **App Scope Lock** (`POST /api/policy`) enforced in real time across `HandsEngine`, `HandsScriptRunner`, and MCP tools.
+- **Zero-Schema-Exploration Fast-Path**: Embedded exact `hands_script` schema and API reference directly in `SKILL.md` to eliminate cold-start MCP schema exploration overhead.
+- **macOS Multi-Monitor & Mixed-DPI Hardening**: Fixed `ScreenCaptureKit` capture scaling to resolve the exact `backingScaleFactor` of the display containing the target window (handles 2× Retina + 1× external monitors & negative coordinates), and anchored the floating HUD status pill to the target window's monitor using authoritative Quartz display bounds.
+- **Windows Prebuilt Binary Compression**: Enabled `EnableCompressionInSingleFile` + stripped debug symbols in `HandsDriverWin.csproj` & `release.yml`, shrinking the Windows x64 binary by >60%.
+- **Linux Wayland + AT-SPI2 Bridge**: Upgraded `drivers/linux` with native Wayland support (`hyprctl` / `swaymsg` windows, `grim` screenshots with real PNG dimensions, `wl-copy` / `wtype` / `ydotool` input) and an optional Python AT-SPI2 accessibility bridge for `ax_snapshot`.
+- **Always-Green Release Workflow + Animated Demo**: Split optional npm OIDC publishing into `.github/workflows/publish-npm.yml` and added an animated README walkthrough (`docs/media/demo-walkthrough.gif`).
+
 ## [0.6.2] - 2026-11-27
 - **macOS Bilingual App Resolution (`Notes` ↔ `备忘录`, `Calculator` ↔ `计算器`, etc.)**: `list_windows`, `resolveWindow`, and `focus_app` now match `localizedName`, `.app` bundle filename, `bundleIdentifier`, and localized display names across `/Applications` and `/System/Applications` with a 2s startup poll — fixing `window_not_found` on localized macOS systems.
 - **Batched macOS AX IPC (`AXUIElementCopyMultipleAttributeValues`)**: Replaced 14–15 per-node serial IPC calls with a single batched Mach IPC call plus lazy action/settable probing, dramatically accelerating `hands_observe` on large macOS apps like Notes, Finder, and Safari.

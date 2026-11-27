@@ -49,9 +49,13 @@ npx -y antigravity-hands doctor
 
 ---
 
-## 核心特性（`v0.6`）
+## 核心特性（`v0.7`）
 
-- **Antigravity.app 原生 Sidecar 实时控制台（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开离线零依赖控制台——实时 SSE 推送桌面画面与 Set-of-Marks 叠图、脉冲点击坐标指示器、每步耗时与后台无抢焦占比时间线、窗口一键唤起/截图标注，以及**一键可视化急停（立即发 `SIGUSR1` 隐藏 HUD 并中止正在执行的脚本循环）**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7 动态演示：冷启动备忘录、552ms 批量无障碍观测、78 编号标注、计算器 100% 后台 AXPress 与 Live Console 驾驶舱" width="92%" />
+</p>
+
+- **Antigravity.app 原生 Sidecar 驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开离线零依赖控制台——实时 SSE 推送桌面画面与 Set-of-Marks 叠图、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）**、后台无抢焦占比时间线、窗口一键唤起/截图标注，以及**一键可视化急停（立即发 `SIGUSR1` 隐藏 HUD 并中止正在执行的脚本循环）**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
 - **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、FIFO 串行队列防竞态与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
 - **三层混合感知 + 5.4× 批量无障碍提速（专治微信 / WPS / 飞书 / Electron）**：
   1. 优先通过批量 Mach IPC 读取系统无障碍树（`@e1..@eN`，后台可读、不截屏）；
@@ -93,9 +97,9 @@ return await hands.screenshot({ app: "备忘录", annotate: true });  // 实时�
 
 | 平台 | 预编译驱动 | 底层驱动实现 |
 | :--- | :--- | :--- |
-| **macOS** (ARM64 / x64) | `macos-arm64` · `macos-x64` | `drivers/macos`（Swift）— `ScreenCaptureKit` 内存取帧、批量 AX IPC + 后台操作、中英文应用名互通、Vision 中英文 OCR、SoM 叠图、无损剪贴板、四步智能唤起、黑屏帧拦截、原生 `repeat`、多屏光晕 HUD + 点击涟漪、`Esc`/鼠标让权、`SIGUSR1` 实时钩子 |
-| **Windows** (x64) | `windows.exe` | `drivers/windows`（C# .NET 8）— UIA 树与后台 `Invoke`/`Value`、`PrintWindow` + SoM 叠图、WinRT OCR、`SendInput` 原生 `repeat` + 无损粘贴、`WDA_EXCLUDEFROMCAPTURE` 隐身光晕 HUD、`WH_KEYBOARD_LL` 全局 `Esc` |
-| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux`（Rust）— `wmctrl`/`xdotool` 窗口与原生 `repeat` 键鼠、无损 `xclip`/`wl-copy` 剪贴板、截屏与 `tesseract` 中英文 OCR |
+| **macOS** (ARM64 / x64) | `macos-arm64` · `macos-x64` | `drivers/macos`（Swift）— `ScreenCaptureKit` 多屏异形 DPI 内存取帧、批量 AX IPC + 后台操作、中英文应用名互通、Vision 中英文 OCR、SoM 叠图、无损剪贴板、四步智能唤起、黑屏帧拦截、原生 `repeat`、多屏跟随光晕 HUD + 点击涟漪、`Esc`/鼠标让权、`SIGUSR1` 实时钩子 |
+| **Windows** (x64) | `windows.exe` | `drivers/windows`（C# .NET 8 单文件压缩瘦身）— UIA 树与后台 `Invoke`/`Value`、`PrintWindow` + SoM 叠图、WinRT OCR、`SendInput` 原生 `repeat` + 无损粘贴、`WDA_EXCLUDEFROMCAPTURE` 隐身光晕 HUD、`WH_KEYBOARD_LL` 全局 `Esc` |
+| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux`（Rust）— X11（`wmctrl`/`xdotool`/`xclip`/`import`）+ 原生 Wayland（`hyprctl`/`swaymsg`/`wtype`/`ydotool`/`wl-copy`/`grim`）+ 可选 AT-SPI2 无障碍桥接 + `tesseract` 中英文 OCR |
 
 ---
 

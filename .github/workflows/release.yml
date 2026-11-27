@@ -7,7 +7,6 @@ on:
 
 permissions:
   contents: write
-  id-token: write
 
 jobs:
   build-macos:
@@ -37,7 +36,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - run: cd drivers/windows && dotnet publish -c Release -r win-x64 -o ../../artifacts
+      - name: Publish compressed single-file Windows x64 driver
+        run: cd drivers/windows && dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o ../../artifacts
       - uses: actions/upload-artifact@v4
         with:
           name: driver-windows-x64
@@ -72,18 +72,3 @@ jobs:
         with:
           files: release-assets/*
           generate_release_notes: true
-
-  publish-npm:
-    needs: [publish-release]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - run: npm --version && npm install
-      - name: Publish to npm via Trusted Publishing (OIDC + Provenance)
-        run: npm publish --provenance --access public

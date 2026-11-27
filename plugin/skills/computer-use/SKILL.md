@@ -1,46 +1,66 @@
 ---
 name: computer-use
-description: Control native desktop applications across macOS, Windows, and Linux via Antigravity Hands (Codex-style persistent JS sandbox `hands_script`, hybrid AX + OCR observe, Set-of-Marks numbered screenshot grounding, smart un-minimize/reopen, native key/scroll repeat, lossless CJK input, HUD glow, and Esc emergency stop). Trigger with /computer-use or when the user asks to inspect or operate a native desktop app.
+description: Control native desktop applications across macOS, Windows, and Linux via Antigravity Hands (Codex-style persistent JS sandbox `hands_script`, batched AX + OCR observe, Set-of-Marks grounding, bilingual app matching, lossless CJK input, HUD glow, Live Console Sidecar, and Esc emergency stop). Trigger with /computer-use or when the user asks to inspect or operate a native desktop app.
 ---
 
 # Antigravity Hands (`/computer-use`)
 
-Use the `antigravity-hands_cua` MCP tools to inspect and operate desktop apps reliably across macOS, Windows, and Linux. **Never fall back to raw `osascript` or shell mouse hacks when `hands_*` tools can do the job.**
+Use the `antigravity-hands_cua` MCP tools to inspect and operate desktop apps reliably across macOS, Windows, and Linux. **Never fall back to raw `osascript` or `open -a` shell hacks when `hands_*` tools can do the job.**
 
-## Fast Tool Cheat-Sheet (no need to inspect schemas first)
+## Fast-Path Rule (Zero Extra Schema Lookups!)
 
-- **`hands_script({ code, reset?, show_hud?, restore_focus? })`** — **PREFERRED for any multi-step, loop, or conditional desktop flow!** Codex-style persistent async JS sandbox with `hands` API + persistent `state` object:
-  - `await hands.windows(app?)`, `await hands.focus(app)` (un-minimizes/reopens & returns `{ window_id, bounds }`)
-  - `const obs = await hands.observe(app)` (`obs.lines` clean text array, `obs.items` `{ref,role,label}`, `obs.find("text")` -> `@e`/`@m` ref, `obs.includes("30/38")`). Return `obs.lines` or extracted fields to keep responses compact!
-  - `await hands.click(refOrOpts)`, `await hands.doubleClick({ app, ocr_text })`, `await hands.rightClick(...)`
-  - `await hands.type("中文内容", ref?)`, `await hands.key("pagedown", { repeat: 29, delay_ms: 35 })`, `await hands.key(["cmd", "s"])`
-  - `await hands.scroll(x, y, -240, { repeat: 5 })`, `await hands.wait(300)`, `await hands.waitFor({ app, ocr_text })`, `await hands.screenshot({ app, annotate: true })`
-- **Single-step / quick tools**:
-  - `hands_list_windows({ app? })` — compact `[VISIBLE]` + `[MINIMIZED / OTHER SPACE]` list.
-  - `hands_focus_app({ app?, window_id?, launch?: true })` — wakes/un-minimizes/reopens & returns fresh `window_id` + `bounds`.
-  - `hands_observe({ app?, window_id?, mode?: "auto"|"ax"|"ocr"|"both" })` — AX (`@e1..`) + automatic Chinese/English OCR (`@m1..`).
-  - `hands_screenshot({ app?, window_id?, annotate?: true, max_width?: 1024 })` — compact JPEG + Set-of-Marks `#1..#N` (`@m1..`).
-  - `hands_click({ ref?, app?, ocr_text?, label?, x?, y?, button?: "left"|"right", click_count?: 1|2, allow_destructive?: false })`
-  - `hands_key({ key?, keys?, modifiers?, repeat?: 1, delay_ms?: 35 })`
-  - `hands_batch({ steps: [...], final_observe?: true, restore_focus?: false })`
+**For any multi-step, loop, or desktop task, call `antigravity-hands_cua/hands_script` IMMEDIATELY using the exact schema below — do NOT waste turns reading the schema files of the other 12 `hands_*` tools first!**
 
-## Fast Navigation & Codex-Level Speed Heuristics
+### Exact `hands_script` Tool Input Schema
+```json
+{
+  "code": "string (required) — async JS body with await & return",
+  "reset": "boolean (optional, default false) — clear persistent `state`",
+  "timeout_ms": "number (optional, default 30000, max 120000)",
+  "max_ops": "number (optional, default 80, max 200)",
+  "show_hud": "boolean (optional, default true) — screenshot-invisible HUD glow",
+  "restore_focus": "boolean (optional, default false)",
+  "restore_cursor": "boolean (optional, default false)",
+  "reset_emergency_stop": "boolean (optional, default false)"
+}
+```
 
-1. **Use `hands_script` for 3+ steps, loops, or navigation**: Example — open a PPT in WPS and jump straight to Slide 30 in ONE turn:
+### Complete `hands` Sandbox API (inside `code`)
+- `await hands.windows(app?)` → `WindowInfo[]` (`{ window_id, pid, app, title, bounds, is_frontmost, is_minimized }`)
+- `await hands.focus(appOrOpts)` → `{ ok, app, pid, window_id, title, bounds, unminimized, relaunched }` — supports bilingual macOS names (`"Notes"` ↔ `"备忘录"`, `"Calculator"` ↔ `"计算器"`, `"WeChat"` ↔ `"微信"`), cold-launches if closed, un-minimizes Dock windows!
+- `const obs = await hands.observe(appOrOpts)` → `{ snapshot_id, strategy, app, window_id, window_title, ax_count, ocr_count, lines, items, find(text), includes(text) }` — batched AX (`@e1..`) + automatic offline CJK/EN OCR (`@m1..`). Return `obs.lines` or compact fields, not the raw full object.
+- `await hands.click(refOrOpts)` / `hands.doubleClick(refOrOpts)` / `hands.rightClick(refOrOpts)` — accepts `"@e3"`, `"@m5"`, `"OCR text"`, or `{ ref?, app?, label?, role?, ocr_text?, x?, y?, allow_destructive?, prefer_background? }`. Prefers 100% background `AXPress` (zero cursor move)!
+- `await hands.type(text, refOrOpts?)` — lossless CJK/Unicode clipboard paste or background `AXSetValue`. Refuses password fields.
+- `await hands.key(keyOrChord, { modifiers?, repeat?, delay_ms? })` — e.g. `hands.key(["cmd", "n"])` or `hands.key("pagedown", { repeat: 29, delay_ms: 35 })`.
+- `await hands.scroll(x, y, deltaY, { delta_x?, repeat?, delay_ms? })` / `await hands.drag(x1, y1, x2, y2, durationMs?)`
+- `await hands.wait(ms)` / `await hands.waitFor({ app?, ocr_text?, label?, role?, timeout_ms? })`
+- `await hands.screenshot({ app?, window_id?, annotate?: true, max_width?: 1024, format?: "jpeg"|"png" })` — streams live to **Hands Live Console** and attaches the image to the tool result!
+- Persistent `state` object survives across `hands_script` turns; `log(...)` records short trace messages.
+
+### Single-Step Tools (only when a 1-call lookup suffices)
+- `hands_list_windows({ app?, include_minimized?: true })`
+- `hands_observe({ app?, window_id?, mode?: "auto"|"ax"|"ocr"|"both" })`
+- `hands_screenshot({ app?, window_id?, annotate?: true, max_width?: 1024 })`
+- `hands_focus_app({ app?, window_id?, launch?: true })`
+- `hands_status({ reset_emergency_stop?: false })`
+
+## Speed & Safety Heuristics
+
+1. **Always batch multi-step workflows into ONE `hands_script`**:
    ```js
    await hands.focus("WPS Office");
    await hands.doubleClick({ app: "WPS Office", ocr_text: "目标文件.pptx" });
-   await hands.waitFor({ app: "WPS Office", ocr_text: "幻灯片", timeout_ms: 8000 });
+   await hands.waitFor({ app: "WPS Office", ocr_text: "/38", timeout_ms: 8000 });
    await hands.key("pagedown", { repeat: 29, delay_ms: 35 });
-   await hands.wait(300);
-   return await hands.observe("WPS Office");
+   await hands.wait(250);
+   const p30 = await hands.observe("WPS Office");
+   return { title: p30.window_title, lines: p30.lines.slice(0, 10) };
    ```
-2. **Never manually calculate thumbnail scroll offsets to jump pages**: In WPS / PowerPoint / Keynote / PDF viewers, use `hands.key("pagedown", { repeat: N - 1, delay_ms: 35 })` (or `home`/`end` / Go-To-Page shortcut) instead of scrolling thumbnail strips and taking repeated screenshots.
-3. **Minimized / Other-Space Windows**: If an app is under `[MINIMIZED / OTHER SPACE]` or capture returns `window_not_visible`, call `hands.focus(app)` first and use the returned `window_id`.
-4. **Safety & Interrupts**:
-   - **`policy_blocked`**: Ask the user before setting `allow_destructive: true` on Send/Delete/Pay actions.
+2. **Never manually calculate thumbnail scroll offsets**: Use `hands.key("pagedown", { repeat: N - 1, delay_ms: 35 })` or `home`/`end` shortcuts.
+3. **Safety & Interrupts**:
+   - **`policy_blocked`**: Covers destructive actions (Send/Delete/Pay), Read-Only Observe Mode, and App Scope Lock. Ask the user before overriding.
    - **`secure_field_refused`**: Ask the user to type passwords/2FA manually.
-   - **`emergency_stop`**: Halt immediately when the user presses `Esc`, moves the mouse away, or clicks Stop in the Live Console.
-5. **Antigravity Desktop App Live Console Sidecar**:
-   - When operating desktop apps from **Antigravity Desktop App**, you can include this one-click sidecar link in your reply so the user can open the real-time viewport, Set-of-Marks inspector, action timeline, and one-click Emergency Stop panel:
+   - **`emergency_stop`**: Halt immediately when the user presses `Esc`, moves the mouse away, or clicks Stop in Live Console.
+4. **Antigravity Desktop App Live Console Sidecar**:
+   - Surface this one-click link when operating desktop apps from Antigravity Desktop App:
      `[Hands Live Console](sidecar://antigravity-hands/hands_console/ui.html)`

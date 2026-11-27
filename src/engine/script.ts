@@ -166,7 +166,8 @@ export class HandsScriptRunner {
         target: string | { app?: string; pid?: number; window_id?: number; launch?: boolean }
       ): Promise<FocusAppResult> => {
         const params = typeof target === "string" ? { app: target, launch: true } : target;
-        this.safety.assertAppAllowed(params.app);
+        this.engine.assertCanMutate("focus");
+        this.engine.assertAppAllowedWithRuntime(params.app);
         await guardOp(`focus(${params.app ?? params.window_id ?? ""})`);
         const res = await this.driver.call<FocusAppResult>("focus_app", {
           app: params.app,
@@ -318,6 +319,7 @@ export class HandsScriptRunner {
         deltaY = -120,
         opts?: { delta_x?: number; repeat?: number; delay_ms?: number }
       ) => {
+        this.engine.assertCanMutate("scroll");
         const rep = opts?.repeat ?? 1;
         await guardOp(`scroll(${deltaY}${rep > 1 ? ` x${rep}` : ""})`);
         return this.driver.call("scroll", {
@@ -337,6 +339,7 @@ export class HandsScriptRunner {
         y2: number,
         durationMs = 250
       ) => {
+        this.engine.assertCanMutate("drag");
         await guardOp("drag");
         return this.driver.call("drag", { x1, y1, x2, y2, duration_ms: durationMs });
       },

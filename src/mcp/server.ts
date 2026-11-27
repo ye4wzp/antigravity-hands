@@ -22,7 +22,7 @@ import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.6.2";
+export const SERVER_VERSION = "0.7.0";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {
@@ -396,6 +396,7 @@ export class HandsMcpServer {
 
         case "hands_focus_app": {
           const start = Date.now();
+          this.engine.assertCanMutate("focus_app");
           this.safety.assertAppAllowed(args.app as string | undefined);
           const res = await this.driver.call<FocusAppResult>("focus_app", {
             app: args.app,
@@ -535,6 +536,7 @@ export class HandsMcpServer {
         }
 
         case "hands_scroll": {
+          this.engine.assertCanMutate("scroll");
           const res = await this.driver.call("scroll", {
             x: args.x,
             y: args.y,
@@ -547,6 +549,7 @@ export class HandsMcpServer {
         }
 
         case "hands_drag": {
+          this.engine.assertCanMutate("drag");
           const res = await this.driver.call("drag", {
             x1: args.x1,
             y1: args.y1,

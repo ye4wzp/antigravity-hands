@@ -229,6 +229,122 @@
         display: flex;
       }
 
+      .readonly-banner {
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 7px 14px;
+        background: var(--amber-soft);
+        border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+        color: #fcd34d;
+        font-size: 12px;
+        flex-shrink: 0;
+      }
+      .readonly-banner.visible {
+        display: flex;
+      }
+
+      .scrubber-bar {
+        display: none;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 11px;
+        border-top: 1px solid var(--border);
+        background: rgba(255, 255, 255, 0.02);
+        font-family: var(--mono);
+        font-size: 10.5px;
+        color: var(--fg-muted);
+      }
+      .scrubber-bar.visible {
+        display: flex;
+      }
+      .scrubber-bar input[type="range"] {
+        flex: 1;
+        accent-color: var(--accent);
+        cursor: pointer;
+      }
+      .scrubber-bar button {
+        padding: 2px 7px;
+        font-size: 10.5px;
+      }
+
+      .policy-card {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 11px;
+        margin-top: 10px;
+      }
+      .policy-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+      .switch {
+        position: relative;
+        width: 38px;
+        height: 21px;
+        flex-shrink: 0;
+      }
+      .switch input {
+        opacity: 0;
+        width: 0;
+        height: 0;
+      }
+      .switch-track {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.28);
+        cursor: pointer;
+        transition: background 0.16s ease;
+      }
+      .switch-track::after {
+        content: "";
+        position: absolute;
+        width: 15px;
+        height: 15px;
+        left: 3px;
+        top: 3px;
+        border-radius: 50%;
+        background: #fff;
+        transition: transform 0.16s ease;
+      }
+      .switch input:checked + .switch-track {
+        background: var(--amber);
+      }
+      .switch input:checked + .switch-track::after {
+        transform: translateX(17px);
+      }
+      .allow-chips {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 7px;
+      }
+      .allow-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        color: var(--accent);
+        font-family: var(--mono);
+        font-size: 10.5px;
+      }
+      .allow-chip button {
+        background: transparent;
+        border: none;
+        color: inherit;
+        padding: 0 2px;
+        font-size: 12px;
+        line-height: 1;
+      }
+
       /* Main scrollable body */
       .main {
         flex: 1;
@@ -724,6 +840,14 @@
         <button id="resumeBtn" class="btn-resume">Resume</button>
       </div>
 
+      <div class="readonly-banner" id="readOnlyBanner">
+        <div>
+          <strong>Read-Only Observe Mode</strong>
+          <span style="margin-left: 6px; opacity: 0.9">Clicks, typing &amp; hotkeys blocked</span>
+        </div>
+        <button id="disableReadOnlyBtn" style="padding: 3px 9px; font-size: 11px">Allow Input</button>
+      </div>
+
       <main class="main">
         <!-- Live Viewport -->
         <section class="card">
@@ -747,6 +871,13 @@
               <img class="viewport-img" id="viewportImg" alt="Live desktop frame" />
               <div class="click-reticle" id="clickReticle" style="display: none"></div>
             </div>
+          </div>
+          <div class="scrubber-bar" id="scrubberBar">
+            <button id="prevFrameBtn" title="Previous frame">◀</button>
+            <input type="range" id="frameSlider" min="0" max="0" value="0" />
+            <button id="nextFrameBtn" title="Next frame">▶</button>
+            <span id="frameCounter">1/1</span>
+            <button id="liveFrameBtn" class="btn-accent">Live</button>
           </div>
           <div class="viewport-toolbar">
             <div class="toolbar-group">
@@ -832,6 +963,32 @@
             <div class="cap-list" id="diagCaps">
               <span class="cap-chip">Click "Check Driver" above</span>
             </div>
+
+            <div class="policy-card">
+              <div class="policy-row">
+                <div>
+                  <div style="font-weight: 600; font-size: 12px">Read-Only Observe Mode</div>
+                  <div class="diag-k">Permit observe &amp; screenshot only; block all clicks, typing &amp; hotkeys</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="readOnlyToggle" />
+                  <span class="switch-track"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="policy-card">
+              <div style="font-weight: 600; font-size: 12px; margin-bottom: 5px">App Scope Lock (Optional)</div>
+              <div class="diag-k" style="margin-bottom: 6px">When set, automation is restricted exclusively to listed apps</div>
+              <div class="win-controls" style="margin-bottom: 0">
+                <input class="input" id="allowAppInput" placeholder="App name (e.g. Notes, WPS Office)..." />
+                <button id="addAllowAppBtn" class="btn-accent">Lock</button>
+              </div>
+              <div class="allow-chips" id="allowChips">
+                <span class="cap-chip">Unlocked (all non-credential apps)</span>
+              </div>
+            </div>
+
             <div class="diag-k" style="margin-top: 12px">Active Safety Guardrails</div>
             <ul class="policy-list">
               <li><span class="dot ok"></span> Password &amp; secure fields refused + values redacted</li>
@@ -854,6 +1011,7 @@
         const el = (id) => document.getElementById(id);
         let currentState = null;
         let lastFrameId = null;
+        let selectedFrameIndex = -1; // -1 = follow Live latest frame
         let windowsCache = [];
 
         function showToast(msg) {
@@ -942,6 +1100,21 @@
             stopBtn.className = "btn-stop";
           }
 
+          // Read-Only Observe Mode banner & cockpit toggle
+          const policy = s.runtime_policy || { read_only: false, temp_allowed_apps: [] };
+          el("readOnlyBanner").classList.toggle("visible", Boolean(policy.read_only));
+          el("readOnlyToggle").checked = Boolean(policy.read_only);
+          const allowApps = Array.isArray(policy.temp_allowed_apps) ? policy.temp_allowed_apps : [];
+          el("allowChips").innerHTML =
+            allowApps.length === 0
+              ? '<span class="cap-chip">Default policy active</span>'
+              : allowApps
+                  .map(
+                    (app) =>
+                      `<span class="allow-chip">${escapeHtml(app)}<button data-remove-app="${escapeHtml(app)}" title="Remove">×</button></span>`
+                  )
+                  .join("");
+
           // KPIs
           el("kpiTotal").textContent = String(s.stats.total_ops);
           const bgPct =
@@ -952,31 +1125,14 @@
           el("kpiScripts").textContent = String(s.stats.scripts_run);
           el("kpiBlocked").textContent = String(s.stats.blocked_ops);
 
-          // Live Viewport Frame
-          const frame = s.latest_frame;
-          if (frame) {
-            el("frameDot").style.opacity = "1";
-            el("frameApp").textContent = frame.app || "Live Viewport";
-            el("frameMeta").textContent =
-              `${frame.width}×${frame.height}` +
-              (frame.annotated ? ` · SoM ${frame.marks_count}` : "") +
-              ` · ${fmtTime(frame.ts)}`;
-
-            if (frame.id !== lastFrameId) {
-              lastFrameId = frame.id;
-              const imgUrl = withToken(`/api/frame?v=${encodeURIComponent(frame.id)}`);
-              const pre = new Image();
-              pre.onload = () => {
-                el("viewportEmpty").style.display = "none";
-                el("viewportWrap").style.display = "inline-block";
-                el("viewportImg").src = imgUrl;
-                updateReticle(frame);
-              };
-              pre.src = imgUrl;
-            } else {
-              updateReticle(frame);
-            }
-          }
+          // Live Viewport Frame + History Scrubber
+          const history =
+            Array.isArray(s.frame_history) && s.frame_history.length > 0
+              ? s.frame_history
+              : s.latest_frame
+                ? [s.latest_frame]
+                : [];
+          renderViewportFrame(history);
 
           // Timeline
           const list = el("eventList");
@@ -1030,6 +1186,50 @@
             el("diagCaps").innerHTML = d.capabilities
               .map((c) => `<span class="cap-chip">${escapeHtml(c)}</span>`)
               .join("");
+          }
+        }
+
+        function renderViewportFrame(history) {
+          const scrubber = el("scrubberBar");
+          if (!history || history.length === 0) {
+            scrubber.classList.remove("visible");
+            return;
+          }
+          const isLive = selectedFrameIndex < 0 || selectedFrameIndex >= history.length - 1;
+          const activeIdx = isLive ? history.length - 1 : Math.max(0, selectedFrameIndex);
+          const frame = history[activeIdx];
+
+          scrubber.classList.toggle("visible", history.length > 1);
+          const slider = el("frameSlider");
+          slider.max = String(Math.max(0, history.length - 1));
+          slider.value = String(activeIdx);
+          el("frameCounter").textContent = `${activeIdx + 1}/${history.length}`;
+          el("liveFrameBtn").textContent = isLive ? "Live" : "Jump Live";
+          el("liveFrameBtn").className = isLive ? "btn-accent" : "";
+
+          if (!frame) return;
+          el("frameDot").style.opacity = isLive ? "1" : "0.5";
+          el("frameApp").textContent = (frame.app || "Live Viewport") + (isLive ? "" : " (Replay)");
+          el("frameMeta").textContent =
+            `${frame.width}×${frame.height}` +
+            (frame.annotated ? ` · SoM ${frame.marks_count}` : "") +
+            ` · ${fmtTime(frame.ts)}`;
+
+          if (frame.id !== lastFrameId) {
+            lastFrameId = frame.id;
+            const imgUrl = withToken(
+              `/api/frame?id=${encodeURIComponent(frame.id)}&v=${encodeURIComponent(frame.id)}`
+            );
+            const pre = new Image();
+            pre.onload = () => {
+              el("viewportEmpty").style.display = "none";
+              el("viewportWrap").style.display = "inline-block";
+              el("viewportImg").src = imgUrl;
+              updateReticle(frame);
+            };
+            pre.src = imgUrl;
+          } else {
+            updateReticle(frame);
           }
         }
 
@@ -1169,12 +1369,66 @@
 
         el("clearBtn").addEventListener("click", async () => {
           try {
+            selectedFrameIndex = -1;
             const data = await apiPost("/api/clear");
             if (data.state) renderState({ state: data.state });
             showToast("Timeline cleared");
           } catch (err) {
             showToast(err.message);
           }
+        });
+
+        // Frame History Scrubber bindings
+        function scrubTo(idx) {
+          const hist = currentState?.frame_history || [];
+          if (hist.length === 0) return;
+          const clamped = Math.max(0, Math.min(hist.length - 1, idx));
+          selectedFrameIndex = clamped >= hist.length - 1 ? -1 : clamped;
+          renderViewportFrame(hist);
+        }
+        el("frameSlider").addEventListener("input", (e) => scrubTo(Number(e.target.value)));
+        el("prevFrameBtn").addEventListener("click", () => {
+          const hist = currentState?.frame_history || [];
+          const cur = selectedFrameIndex < 0 ? hist.length - 1 : selectedFrameIndex;
+          scrubTo(cur - 1);
+        });
+        el("nextFrameBtn").addEventListener("click", () => {
+          const hist = currentState?.frame_history || [];
+          const cur = selectedFrameIndex < 0 ? hist.length - 1 : selectedFrameIndex;
+          scrubTo(cur + 1);
+        });
+        el("liveFrameBtn").addEventListener("click", () => {
+          selectedFrameIndex = -1;
+          renderViewportFrame(currentState?.frame_history || []);
+        });
+
+        // Live Safety Policy Cockpit bindings
+        async function updatePolicy(patch, toastMsg) {
+          try {
+            const data = await apiPost("/api/policy", patch);
+            if (data.state) renderState({ state: data.state });
+            if (toastMsg) showToast(toastMsg);
+          } catch (err) {
+            showToast(err.message);
+          }
+        }
+        el("readOnlyToggle").addEventListener("change", (e) => {
+          const on = Boolean(e.target.checked);
+          updatePolicy({ read_only: on }, on ? "Read-Only Observe Mode enabled" : "Desktop input enabled");
+        });
+        el("disableReadOnlyBtn").addEventListener("click", () => {
+          updatePolicy({ read_only: false }, "Desktop input enabled");
+        });
+        el("addAllowAppBtn").addEventListener("click", () => {
+          const val = (el("allowAppInput").value || "").trim();
+          if (!val) return;
+          el("allowAppInput").value = "";
+          updatePolicy({ add_allowed_app: val }, `Allowlisted ${val}`);
+        });
+        el("allowChips").addEventListener("click", (e) => {
+          const btn = e.target.closest("button[data-remove-app]");
+          if (!btn) return;
+          updatePolicy({ remove_allowed_app: btn.dataset.removeApp }, `Removed ${btn.dataset.removeApp}`);
         });
 
         el("winList").addEventListener("click", async (e) => {

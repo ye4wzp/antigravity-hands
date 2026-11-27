@@ -131,6 +131,33 @@ export class HandsEngine {
     }
   }
 
+  public assertCanMutate(actionName: string): void {
+    this.assertNotStopped();
+    if (this.telemetry.isReadOnlyMode()) {
+      throw new HandsError({
+        code: "policy_blocked",
+        message: `Blocked ${actionName}: Read-Only Observe Mode is enabled in Hands Live Console. Disable it in Safety & System to permit desktop input.`,
+        retryable: false,
+      });
+    }
+  }
+
+  public assertAppAllowedWithRuntime(app?: string): void {
+    this.safety.assertAppAllowed(app);
+    if (!app) return;
+    const scopeLock = this.telemetry.getTempAllowedApps();
+    if (
+      scopeLock.length > 0 &&
+      !scopeLock.some((allowed) => app.toLowerCase().includes(allowed.toLowerCase()))
+    ) {
+      throw new HandsError({
+        code: "policy_blocked",
+        message: `Blocked app "${app}": App Scope Lock is active in Hands Live Console (allowed: ${scopeLock.join(", ")}).`,
+        retryable: false,
+      });
+    }
+  }
+
   public async takeSnapshot(params: {
     app?: string;
     window_id?: number;
@@ -164,7 +191,7 @@ export class HandsEngine {
     languages?: string[];
   }): Promise<ObserveResult> {
     const start = Date.now();
-    this.safety.assertAppAllowed(params.app);
+    this.assertAppAllowedWithRuntime(params.app);
     const mode: ObserveMode =
       params.mode ?? (params.include_ocr ? "both" : "auto");
     const minAx = params.min_ax_nodes ?? 5;
@@ -355,7 +382,7 @@ export class HandsEngine {
     allow_destructive?: boolean;
     restore_cursor?: boolean;
   }): Promise<{ method: string; x?: number; y?: number; ref?: string; matched_text?: string }> {
-    this.assertNotStopped();
+    this.assertCanMutate("click");
     const start = Date.now();
     const button = params.button ?? "left";
     const clickCount = params.click_count ?? 1;
@@ -562,7 +589,7 @@ export class HandsEngine {
     method?: "auto" | "clipboard" | "keystrokes";
     prefer_background?: boolean;
   }): Promise<{ method: string; length: number; ref?: string }> {
-    this.assertNotStopped();
+    this.assertCanMutate("type_text");
     const start = Date.now();
     const preferBg = params.prefer_background ?? true;
     let resolvedNode: AxNode | null = null;
@@ -681,7 +708,7 @@ export class HandsEngine {
     repeat?: number;
     delay_ms?: number;
   }): Promise<unknown> {
-    this.assertNotStopped();
+    this.assertCanMutate("key");
     const start = Date.now();
     const repeat = params.repeat ?? 1;
     const delay_ms = params.delay_ms ?? 35;

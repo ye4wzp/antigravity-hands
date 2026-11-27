@@ -188,10 +188,25 @@ final class HudOverlayController {
 
     private init() {}
 
-    /// Accurate CG (top-left on primary display) -> Cocoa (bottom-left on primary display) Y flip
-    /// that works across multi-monitor macOS setups.
+    /// Authoritative Quartz primary display height for CG (top-left) -> Cocoa (bottom-left) conversion
+    /// across arbitrary multi-monitor arrangements (including negative X/Y secondary displays).
     private func primaryScreenHeight() -> CGFloat {
-        NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
+        let h = CGDisplayBounds(CGMainDisplayID()).height
+        if h > 0 { return h }
+        return NSScreen.screens.first?.frame.height ?? NSScreen.main?.frame.height ?? 900
+    }
+
+    private func screenFor(cgBounds: RectDTO?, primaryH: CGFloat) -> NSScreen? {
+        if let b = cgBounds, b.width > 10, b.height > 10 {
+            let centerPt = NSPoint(
+                x: CGFloat(b.x + b.width / 2.0),
+                y: primaryH - CGFloat(b.y + b.height / 2.0)
+            )
+            if let hit = NSScreen.screens.first(where: { $0.frame.contains(centerPt) }) {
+                return hit
+            }
+        }
+        return NSScreen.main ?? NSScreen.screens.first
     }
 
     func show(bounds: RectDTO?, status: String, state: String) {
@@ -199,7 +214,7 @@ final class HudOverlayController {
         SafetyGuard.shared.setHudVisible(true)
 
         let primaryH = primaryScreenHeight()
-        let pillScreen = NSScreen.main ?? NSScreen.screens.first
+        let pillScreen = screenFor(cgBounds: bounds, primaryH: primaryH)
         if let screen = pillScreen {
             let pillWidth: CGFloat = 410
             let pillHeight: CGFloat = 34
