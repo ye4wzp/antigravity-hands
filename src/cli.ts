@@ -1,0 +1,119 @@
+#!/usr/bin/env node
+import { StdioDriverClient } from "./driver/client.js";
+import { runHook } from "./hooks/runner.js";
+import { installPlugin, runDoctor, uninstallPlugin, type InstallScope } from "./installer/index.js";
+import { McpStdioTransport } from "./mcp/protocol.js";
+import { HandsMcpServer, SERVER_VERSION } from "./mcp/server.js";
+
+function printHelp(): void {
+  console.log(`antigravity-hands v${SERVER_VERSION}
+
+Cross-platform Computer Use plugin & MCP server for Google Antigravity (CLI, App, IDE).
+
+Usage:
+  antigravity-hands mcp                          Start MCP stdio server
+  antigravity-hands install [--scope global|workspace]
+                                                 Install as Antigravity plugin
+  antigravity-hands uninstall [--scope global|workspace]
+                                                 Remove Antigravity plugin
+  antigravity-hands doctor                       Verify driver & OS permissions
+  antigravity-hands hook <stop|post-tool-use>    Run Antigravity lifecycle hook
+  antigravity-hands --version                    Show version
+`);
+}
+
+function parseScope(args: string[]): InstallScope {
+  const idx = args.indexOf("--scope");
+  if (idx !== -1 && args[idx + 1] === "workspace") {
+    return "workspace";
+  }
+  return "global";
+}
+
+async function main(): Promise<void> {
+  const args = process.argv.slice(2);
+  const cmd = args[0];
+
+  if (!cmd || cmd === "-h" || cmd === "--help" || cmd === "help") {
+    printHelp();
+    return;
+  }
+
+  if (cmd === "-v" || cmd === "--version") {
+    console.log(SERVER_VERSION);
+    return;
+  }
+
+  if (cmd === "mcp") {
+    const driver = new StdioDriverClient();
+    const server = new HandsMcpServer(driver);
+    const transport = new McpStdioTransport(
+      process.stdin,
+      process.stdout,
+      (req) => server.handleRequest(req)
+    );
+
+    let shuttingDown = false;
+    const shutdown = async (waitForPending: boolean) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      if (waitForPending) {
+        await transport.waitForIdle();
+      }
+      await driver.call("release_keys").catch(() => undefined);
+      await driver.close();
+      process.exit(0);
+    };
+
+    process.on("SIGINT", () => void shutdown(false));
+    process.on("SIGTERM", () => void shutdown(false));
+    process.stdin.on("end", () => void shutdown(true));
+    transport.start();
+    return;
+  }
+
+  if (cmd === "install") {
+    const scope = parseScope(args.slice(1));
+    const res = installPlugin({ scope });
+    console.log(`Installed Antigravity plugin (${scope}) at:\n  ${res.targetDir}`);
+    if (!res.driverFound) {
+      console.log("\nWarning: Native platform driver binary was not found yet.");
+      console.log("Run `npm run build:macos` (or build your platform driver) and then `antigravity-hands doctor`.");
+    } else {
+      console.log("\nRun `antigravity-hands doctor` to verify permissions, then restart Antigravity / agy.");
+    }
+    return;
+  }
+
+  if (cmd === "uninstall") {
+    const scope = parseScope(args.slice(1));
+    const res = uninstallPlugin({ scope });
+    console.log(
+      res.removed
+        ? `Removed Antigravity plugin from ${res.targetDir}`
+        : `Plugin was not installed at ${res.targetDir}`
+    );
+    return;
+  }
+
+  if (cmd === "doctor") {
+    const code = await runDoctor();
+    process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "hook") {
+    const eventName = args[1] ?? "stop";
+    await runHook(eventName);
+    return;
+  }
+
+  console.error(`Unknown command: ${cmd}\n`);
+  printHelp();
+  process.exitCode = 1;
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});

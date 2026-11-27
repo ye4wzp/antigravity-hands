@@ -1,0 +1,315 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { HandsEngine, formatWindowsCompact } from "../src/engine/batch.js";
+import { SnapshotStore } from "../src/engine/snapshot.js";
+import { SafetyPolicyEngine } from "../src/safety/policy.js";
+import {
+  HandsError,
+  type AxSnapshotResult,
+  type IDriverClient,
+  type OcrResult,
+  type ScreenshotResult,
+} from "../src/types.js";
+
+class MockDriver implements IDriverClient {
+  public calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  public failNextAxAction = false;
+  public sparseAx = false;
+
+  async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+    this.calls.push({ method, params });
+    switch (method) {
+      case "list_windows":
+        return {
+          windows: [
+            {
+              window_id: 1001,
+              pid: 42,
+              app: String(params?.app ?? "Notes"),
+              title: "Notes",
+              bounds: { x: 10, y: 20, width: 800, height: 600 },
+              is_frontmost: true,
+              is_minimized: false,
+            },
+          ],
+        } as T;
+      case "ax_snapshot": {
+        const snap: AxSnapshotResult = {
+          app: String(params?.app ?? "Notes"),
+          pid: 42,
+          window_id: 1001,
+          window_title: "Notes",
+          window_bounds: { x: 10, y: 20, width: 800, height: 600 },
+          nodes: this.sparseAx
+            ? []
+            : [
+                {
+                  ref: "@e1",
+                  role: "AXButton",
+                  label: "New Note",
+                  value: null,
+                  enabled: true,
+                  focused: false,
+                  is_secure: false,
+                  bounds: { x: 100, y: 50, width: 40, height: 24 },
+                  actions: ["AXPress"],
+                  path: [0, 1],
+                },
+                {
+                  ref: "@e2",
+                  role: "AXTextArea",
+                  label: "Editor",
+                  value: "",
+                  enabled: true,
+                  focused: true,
+                  is_secure: false,
+                  bounds: { x: 200, y: 120, width: 400, height: 300 },
+                  actions: ["AXSetValue"],
+                  path: [0, 2],
+                },
+                {
+                  ref: "@e3",
+                  role: "AXButton",
+                  label: "删除笔记",
+                  value: null,
+                  enabled: true,
+                  focused: false,
+                  is_secure: false,
+                  bounds: { x: 600, y: 50, width: 60, height: 24 },
+                  actions: ["AXPress"],
+                  path: [0, 3],
+                },
+              ],
+          truncated: false,
+        };
+        return snap as T;
+      }
+      case "ocr": {
+        const ocr: OcrResult = {
+          app: String(params?.app ?? "WeChat"),
+          window_id: 1001,
+          lines: [
+            {
+              text: "文件传输助手",
+              confidence: 0.99,
+              bounds: { x: 40, y: 120, width: 120, height: 24 },
+              center: { x: 100, y: 132 },
+            },
+            {
+              text: "确认支付",
+              confidence: 0.98,
+              bounds: { x: 300, y: 400, width: 80, height: 30 },
+              center: { x: 340, y: 415 },
+            },
+          ],
+        };
+        return ocr as T;
+      }
+      case "screenshot": {
+        const shot: ScreenshotResult = {
+          mime_type: "image/png",
+          data_base64: "iVBORw0KGgo=",
+          width: 800,
+          height: 600,
+          logical_bounds: { x: 10, y: 20, width: 800, height: 600 },
+          scale_x: 1,
+          scale_y: 1,
+          app: "WeChat",
+          window_id: 1001,
+          marks: params?.annotate
+            ? [
+                {
+                  ref: "@m1",
+                  index: 1,
+                  source: "ocr",
+                  role: "OCRText",
+                  label: "文件传输助手",
+                  bounds: { x: 40, y: 120, width: 120, height: 24 },
+                  center: { x: 100, y: 132 },
+                },
+              ]
+            : undefined,
+        };
+        return shot as T;
+      }
+      case "ax_action":
+        if (this.failNextAxAction) {
+          this.failNextAxAction = false;
+          throw new HandsError({ code: "element_not_found", message: "AXPress unsupported" });
+        }
+        return { ok: true } as T;
+      case "capture_focus_state":
+        return { pid: 99, app: "Terminal", cursor: { x: 50, y: 50 } } as T;
+      case "focus_app":
+        return {
+          ok: true,
+          app: String(params?.app ?? "WPS Office"),
+          pid: 42,
+          window_id: 44590,
+          title: "WPS Office",
+          bounds: { x: 0, y: 37, width: 1512, height: 847 },
+          unminimized: true,
+          relaunched: false,
+        } as T;
+      default:
+        return { ok: true } as T;
+    }
+  }
+
+  async close(): Promise<void> {}
+}
+
+describe("SnapshotStore & HandsEngine v0.2", () => {
+  it("prefers background AXPress/AXSetValue, auto-infers HUD bounds, and restores focus", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const result = await engine.runBatch({
+      restore_focus: true,
+      restore_cursor: true,
+      steps: [
+        { action: "ax_snapshot", app: "Notes" },
+        { action: "click", ref: "@e1" },
+        { action: "type_text", ref: "@e2", text: "你好 Antigravity Hands" },
+      ],
+    });
+
+    assert.equal(result.ok, true);
+    assert.equal(result.completed_steps, 3);
+    const hudShow = driver.calls.find((c) => c.method === "hud_show");
+    assert.ok(hudShow?.params?.bounds, "expected automatic window bounds for HUD glow");
+    assert.ok(driver.calls.some((c) => c.method === "hud_hide"));
+    assert.ok(driver.calls.some((c) => c.method === "restore_focus_state"));
+    assert.ok(driver.calls.some((c) => c.method === "ax_action" && c.params?.action === "press"));
+    assert.ok(driver.calls.some((c) => c.method === "ax_action" && c.params?.action === "set_value"));
+  });
+
+  it("aborts batch immediately on destructive policy violation and still hides HUD", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const result = await engine.runBatch({
+      steps: [
+        { action: "ax_snapshot", app: "Notes" },
+        { action: "click", ref: "@e3" },
+        { action: "press_key", key: "enter" },
+      ],
+    });
+
+    assert.equal(result.ok, false);
+    assert.equal(result.completed_steps, 1);
+    assert.match(result.aborted_reason ?? "", /policy_blocked/);
+    assert.equal(driver.calls.some((c) => c.method === "press_key"), false);
+    assert.ok(driver.calls.some((c) => c.method === "hud_hide"));
+  });
+
+  it("falls back to synthetic click when background AXPress fails", async () => {
+    const driver = new MockDriver();
+    driver.failNextAxAction = true;
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const snap = await engine.takeSnapshot({ app: "Notes" });
+    const clickRes = await engine.clickTarget({ ref: "@e1", snapshot_id: snap.snapshot_id });
+
+    assert.equal(clickRes.method, "synthetic_click");
+    assert.equal(clickRes.x, 120);
+    assert.equal(clickRes.y, 62);
+  });
+
+  it("hands_observe auto-augments sparse AX apps with clickable @m1 OCR refs", async () => {
+    const driver = new MockDriver();
+    driver.sparseAx = true;
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const obs = await engine.observe({ app: "WeChat" });
+    assert.equal(obs.strategy, "ax+ocr");
+    assert.equal(obs.ocr_count, 2);
+    assert.match(obs.compact, /@m1 \(OCRText\) "文件传输助手"/);
+
+    const clickRes = await engine.clickTarget({ ref: "@m1", snapshot_id: obs.snapshot_id });
+    assert.equal(clickRes.method, "som_ocr_click");
+    assert.equal(clickRes.x, 100);
+    assert.equal(clickRes.y, 132);
+  });
+
+  it("blocks destructive Chinese OCR text clicks unless explicitly allowed", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    await assert.rejects(
+      () => engine.clickTarget({ app: "WeChat", ocr_text: "确认支付" }),
+      (err: unknown) => err instanceof HandsError && err.code === "policy_blocked"
+    );
+
+    const allowed = await engine.clickTarget({
+      app: "WeChat",
+      ocr_text: "确认支付",
+      allow_destructive: true,
+    });
+    assert.equal(allowed.method, "ocr_click");
+    assert.equal(allowed.x, 340);
+    assert.equal(allowed.y, 415);
+  });
+
+  it("saves Set-of-Marks screenshot annotations into SnapshotStore for @m1 clicking", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const { snapshot_id } = await engine.takeScreenshot({ app: "WeChat", annotate: true });
+    assert.ok(snapshot_id);
+    const clickRes = await engine.clickTarget({ ref: "@m1", snapshot_id });
+    assert.equal(clickRes.method, "som_ocr_click");
+    assert.equal(clickRes.x, 100);
+    assert.equal(clickRes.y, 132);
+  });
+
+  it("supports hands_batch final_observe=true and updates HUD bounds after focus_app", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const res = await engine.runBatch({
+      final_observe: true,
+      final_observe_delay_ms: 10,
+      steps: [
+        { action: "focus_app", app: "WPS Office" },
+        { action: "double_click", ocr_text: "文件传输助手", app: "WPS Office" },
+      ],
+    });
+
+    assert.equal(res.ok, true);
+    assert.ok(res.final_observe);
+    assert.ok(res.final_snapshot_id);
+    assert.equal(res.final_observe?.app, "WPS Office");
+    const hudShows = driver.calls.filter((c) => c.method === "hud_show");
+    assert.deepEqual(hudShows[1]?.params?.bounds, { x: 0, y: 37, width: 1512, height: 847 });
+  });
+
+  it("formats list_windows into compact visible + minimized sections", () => {
+    const text = formatWindowsCompact({
+      frontmost_app: "Terminal",
+      windows: [
+        {
+          window_id: 1,
+          pid: 10,
+          app: "Terminal",
+          title: "agy",
+          bounds: { x: 0, y: 0, width: 900, height: 600 },
+          is_frontmost: true,
+          is_minimized: false,
+        },
+        {
+          window_id: 2,
+          pid: 20,
+          app: "WPS Office",
+          title: "首页",
+          bounds: { x: 0, y: 37, width: 1512, height: 847 },
+          is_frontmost: false,
+          is_minimized: true,
+        },
+      ],
+    });
+    assert.match(text, /\[VISIBLE\]/);
+    assert.match(text, /\[MINIMIZED \/ OTHER SPACE\]/);
+    assert.match(text, /#2 \| WPS Office/);
+  });
+});

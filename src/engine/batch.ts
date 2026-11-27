@@ -1,0 +1,927 @@
+import {
+  HandsError,
+  type AxNode,
+  type AxSnapshotResult,
+  type BatchResult,
+  type BatchStep,
+  type BatchStepReport,
+  type FocusAppResult,
+  type FocusState,
+  type IDriverClient,
+  type ListWindowsResult,
+  type ObserveMode,
+  type ObserveResult,
+  type OcrResult,
+  type Rect,
+  type ScreenshotResult,
+  type StoredSnapshot,
+} from "../types.js";
+import { SafetyPolicyEngine } from "../safety/policy.js";
+import { SnapshotStore } from "./snapshot.js";
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function centerOf(rect: Rect): { x: number; y: number } {
+  return {
+    x: Math.round(rect.x + rect.width / 2),
+    y: Math.round(rect.y + rect.height / 2),
+  };
+}
+
+export function formatWindowsCompact(res: ListWindowsResult): string {
+  const visible = res.windows.filter((w) => !w.is_minimized);
+  const offscreen = res.windows.filter((w) => w.is_minimized);
+  const lines: string[] = [
+    `frontmost: ${res.frontmost_app ?? "unknown"} | visible: ${visible.length} | minimized/other-space: ${offscreen.length}`,
+  ];
+
+  const fmt = (w: ListWindowsResult["windows"][number]) => {
+    const b = w.bounds;
+    const titlePart = w.title ? ` "${w.title.slice(0, 72)}"` : "";
+    const frontTag = w.is_frontmost ? " *frontmost*" : "";
+    return `#${w.window_id} | ${w.app} (pid ${w.pid})${titlePart} | [${Math.round(b.x)},${Math.round(b.y)},${Math.round(b.width)}x${Math.round(b.height)}]${frontTag}`;
+  };
+
+  if (visible.length > 0) {
+    lines.push("[VISIBLE]");
+    for (const w of visible) lines.push(fmt(w));
+  }
+  if (offscreen.length > 0) {
+    lines.push("[MINIMIZED / OTHER SPACE]");
+    for (const w of offscreen) lines.push(fmt(w));
+  }
+  if (visible.length === 0 && offscreen.length === 0) {
+    lines.push("(no matching windows)");
+  }
+  return lines.join("\n");
+}
+
+export function formatBatchCompact(res: BatchResult): string {
+  const header = `batch: ${res.ok ? "OK" : "FAILED"} (${res.completed_steps}/${res.total_steps} steps, ${res.total_duration_ms}ms)${res.final_snapshot_id ? ` | snapshot_id: ${res.final_snapshot_id}` : ""}`;
+  const lines = [header];
+  if (res.aborted_reason) {
+    lines.push(`aborted: ${res.aborted_reason}`);
+  }
+  for (const s of res.steps) {
+    if (s.ok) {
+      let brief = "";
+      if (s.data && typeof s.data === "object") {
+        const d = s.data as Record<string, unknown>;
+        if (typeof d.compact === "string") {
+          brief = `snapshot=${String(d.snapshot_id ?? "")} nodes=${String(d.node_count ?? "")}`;
+        } else {
+          brief = JSON.stringify(d);
+        }
+      }
+      lines.push(`#${s.index} ${s.action} (${s.duration_ms}ms): ok${brief ? ` ${brief}` : ""}`);
+    } else {
+      lines.push(`#${s.index} ${s.action} (${s.duration_ms}ms): ERR ${s.error?.code ?? "error"}: ${s.error?.message ?? ""}`);
+    }
+  }
+  if (res.final_observe) {
+    lines.push(
+      `[FINAL OBSERVE] strategy: ${res.final_observe.strategy} (ax=${res.final_observe.ax_count}, ocr=${res.final_observe.ocr_count})\n${res.final_observe.compact}`
+    );
+  }
+  return lines.join("\n");
+}
+
+export function formatScreenshotMetaCompact(
+  shot: ScreenshotResult,
+  snapshotId?: string
+): string {
+  const b = shot.logical_bounds;
+  const header = [
+    `screenshot: ${shot.width}x${shot.height} ${shot.mime_type}`,
+    `bounds: [${Math.round(b.x)},${Math.round(b.y)},${Math.round(b.width)}x${Math.round(b.height)}]`,
+    snapshotId ? `snapshot_id: ${snapshotId}` : null,
+    shot.marks ? `marks: ${shot.marks.length}` : null,
+  ]
+    .filter(Boolean)
+    .join(" | ");
+
+  if (!shot.marks || shot.marks.length === 0) return header;
+  const lines = [header];
+  for (const m of shot.marks) {
+    lines.push(
+      `${m.ref} [${m.source}] ${JSON.stringify(m.label)} @(${Math.round(m.center.x)},${Math.round(m.center.y)})`
+    );
+  }
+  return lines.join("\n");
+}
+
+export class HandsEngine {
+  constructor(
+    private readonly driver: IDriverClient,
+    private readonly snapshots: SnapshotStore,
+    private readonly safety: SafetyPolicyEngine
+  ) {}
+
+  public async takeSnapshot(params: {
+    app?: string;
+    window_id?: number;
+    max_depth?: number;
+    max_nodes?: number;
+    include_menubar?: boolean;
+  }): Promise<StoredSnapshot> {
+    this.safety.assertAppAllowed(params.app);
+    const raw = await this.driver.call<AxSnapshotResult>("ax_snapshot", params);
+    this.safety.assertAppAllowed(raw.app);
+    const sanitized = this.safety.sanitizeSnapshot(raw);
+    return this.snapshots.save(sanitized);
+  }
+
+  /**
+   * Smart hybrid observer:
+   * - mode="auto" (default): reads AX tree first; if AX is unavailable or sparse (< min_ax_nodes),
+   *   automatically merges native offline Chinese/English OCR marks (@m1..@mN).
+   * - mode="ax": AX tree only (fastest).
+   * - mode="ocr": native OCR only (best for known canvas/Qt apps).
+   * - mode="both" (or include_ocr=true): always merges AX + OCR.
+   */
+  public async observe(params: {
+    app?: string;
+    window_id?: number;
+    mode?: ObserveMode;
+    include_ocr?: boolean;
+    min_ax_nodes?: number;
+    max_depth?: number;
+    max_nodes?: number;
+    languages?: string[];
+  }): Promise<ObserveResult> {
+    this.safety.assertAppAllowed(params.app);
+    const mode: ObserveMode =
+      params.mode ?? (params.include_ocr ? "both" : "auto");
+    const minAx = params.min_ax_nodes ?? 5;
+    let axRaw: AxSnapshotResult | null = null;
+
+    if (mode !== "ocr") {
+      try {
+        const raw = await this.driver.call<AxSnapshotResult>("ax_snapshot", {
+          app: params.app,
+          window_id: params.window_id,
+          max_depth: params.max_depth ?? 20,
+          max_nodes: params.max_nodes ?? 200,
+        });
+        this.safety.assertAppAllowed(raw.app);
+        axRaw = this.safety.sanitizeSnapshot(raw);
+      } catch (err) {
+        if (
+          mode === "ax" ||
+          (err instanceof HandsError &&
+            (err.code === "policy_blocked" ||
+              err.code === "permission_denied" ||
+              err.code === "emergency_stop"))
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    const axCount = axRaw?.nodes.length ?? 0;
+    const needsOcr =
+      mode === "ocr" ||
+      mode === "both" ||
+      (mode === "auto" && (!axRaw || axCount < minAx));
+
+    if (!needsOcr && axRaw) {
+      const saved = this.snapshots.save(axRaw);
+      return {
+        snapshot_id: saved.snapshot_id,
+        strategy: "ax",
+        app: saved.app,
+        window_id: saved.window_id,
+        window_title: saved.window_title,
+        window_bounds: saved.window_bounds,
+        ax_count: axCount,
+        ocr_count: 0,
+        nodes: saved.nodes,
+        compact: SnapshotStore.formatCompact(saved),
+      };
+    }
+
+    let ocrRes: OcrResult | null = null;
+    try {
+      ocrRes = await this.driver.call<OcrResult>("ocr", {
+        app: axRaw?.app ?? params.app,
+        window_id: axRaw?.window_id ?? params.window_id,
+        languages: params.languages ?? ["zh-Hans", "zh-Hant", "en-US"],
+      });
+    } catch (err) {
+      if (
+        !axRaw ||
+        mode === "ocr" ||
+        (err instanceof HandsError && err.code === "window_not_visible")
+      ) {
+        throw err;
+      }
+    }
+
+    const base: AxSnapshotResult = axRaw ?? {
+      app: ocrRes?.app ?? params.app ?? "Desktop",
+      pid: 0,
+      window_id: ocrRes?.window_id ?? params.window_id,
+      window_title: ocrRes?.app ?? params.app ?? "Desktop",
+      nodes: [],
+      truncated: false,
+    };
+
+    const merged = ocrRes
+      ? this.snapshots.mergeOcrLines(base, ocrRes.lines)
+      : this.snapshots.save(base);
+    const ocrCount = Math.max(0, merged.nodes.length - axCount);
+
+    return {
+      snapshot_id: merged.snapshot_id,
+      strategy: axRaw && ocrCount > 0 ? "ax+ocr" : axRaw ? "ax" : "ocr",
+      app: merged.app,
+      window_id: merged.window_id,
+      window_title: merged.window_title,
+      window_bounds: merged.window_bounds,
+      ax_count: axCount,
+      ocr_count: ocrCount,
+      nodes: merged.nodes,
+      compact: SnapshotStore.formatCompact(merged),
+    };
+  }
+
+  public async takeScreenshot(params: {
+    app?: string;
+    window_id?: number;
+    max_width?: number;
+    format?: "png" | "jpeg";
+    annotate?: boolean;
+    languages?: string[];
+  }): Promise<{ shot: ScreenshotResult; snapshot_id?: string }> {
+    this.safety.assertAppAllowed(params.app);
+    const shot = await this.driver.call<ScreenshotResult>("screenshot", {
+      app: params.app,
+      window_id: params.window_id,
+      max_width: params.max_width ?? 1024,
+      format: params.format ?? "jpeg",
+      annotate: params.annotate ?? false,
+      languages: params.languages ?? ["zh-Hans", "zh-Hant", "en-US"],
+    });
+
+    let snapshotId: string | undefined;
+    if (params.annotate && shot.marks && shot.marks.length > 0) {
+      const saved = this.snapshots.saveMarks({
+        app: shot.app ?? params.app ?? "Desktop",
+        window_id: shot.window_id ?? params.window_id,
+        window_bounds: shot.logical_bounds,
+        marks: shot.marks,
+      });
+      snapshotId = saved.snapshot_id;
+    }
+
+    return { shot, snapshot_id: snapshotId };
+  }
+
+  public async clickTarget(params: {
+    ref?: string;
+    snapshot_id?: string;
+    app?: string;
+    window_id?: number;
+    label?: string;
+    role?: string;
+    ocr_text?: string;
+    x?: number;
+    y?: number;
+    button?: "left" | "right";
+    click_count?: number;
+    prefer_background?: boolean;
+    allow_destructive?: boolean;
+    restore_cursor?: boolean;
+  }): Promise<{ method: string; x?: number; y?: number; ref?: string; matched_text?: string }> {
+    const button = params.button ?? "left";
+    const clickCount = params.click_count ?? 1;
+    const preferBg = params.prefer_background ?? true;
+
+    if (params.ocr_text) {
+      this.safety.assertAppAllowed(params.app);
+      const ocr = await this.driver.call<OcrResult>("ocr", {
+        app: params.app,
+        window_id: params.window_id,
+        languages: ["zh-Hans", "zh-Hant", "en-US"],
+      });
+      const needle = params.ocr_text.trim().toLowerCase();
+      const hit =
+        ocr.lines.find((l) => l.text.trim().toLowerCase() === needle) ??
+        ocr.lines.find((l) => l.text.toLowerCase().includes(needle));
+      if (!hit) {
+        throw new HandsError({
+          code: "element_not_found",
+          message: `OCR could not find text "${params.ocr_text}" in ${params.app ?? "target window"}.`,
+          retryable: true,
+        });
+      }
+      this.safety.assertTextTargetAllowed(hit.text, {
+        allowDestructive: params.allow_destructive,
+      });
+      if (params.app || params.window_id) {
+        await this.driver.call("focus_app", {
+          app: params.app,
+          window_id: params.window_id,
+          launch: false,
+        });
+        await sleep(80);
+      }
+      await this.driver.call("click", {
+        x: hit.center.x,
+        y: hit.center.y,
+        button,
+        click_count: clickCount,
+        restore_cursor: params.restore_cursor ?? false,
+      });
+      return {
+        method: "ocr_click",
+        x: hit.center.x,
+        y: hit.center.y,
+        matched_text: hit.text,
+      };
+    }
+
+    let resolvedNode: AxNode | null = null;
+    let resolvedSnap: StoredSnapshot | null = null;
+
+    if (params.ref) {
+      const res = this.snapshots.resolveRef(params.ref, params.snapshot_id);
+      resolvedSnap = res.snapshot;
+      resolvedNode = res.node;
+    } else if (params.label || params.role) {
+      resolvedSnap = await this.takeSnapshot({
+        app: params.app,
+        window_id: params.window_id,
+      });
+      resolvedNode = this.snapshots.findSemantic(resolvedSnap, {
+        app: params.app,
+        window_id: params.window_id,
+        label: params.label,
+        role: params.role,
+      });
+      if (!resolvedNode) {
+        throw new HandsError({
+          code: "element_not_found",
+          message: `Could not find element matching label="${params.label ?? ""}" role="${params.role ?? ""}" in ${resolvedSnap.app}.`,
+          retryable: true,
+        });
+      }
+    }
+
+    if (resolvedNode && resolvedSnap) {
+      this.safety.assertAppAllowed(resolvedSnap.app);
+      this.safety.assertElementAllowed(resolvedNode, {
+        allowDestructive: params.allow_destructive,
+      });
+
+      const canBackgroundPress =
+        preferBg &&
+        button === "left" &&
+        clickCount === 1 &&
+        resolvedNode.path.length > 0 &&
+        resolvedNode.actions.some(
+          (a) => a === "AXPress" || a === "invoke" || a === "press"
+        );
+
+      if (canBackgroundPress) {
+        try {
+          await this.driver.call("ax_action", {
+            pid: resolvedSnap.pid,
+            window_id: resolvedSnap.window_id,
+            path: resolvedNode.path,
+            action: "press",
+          });
+          return { method: "background_ax_press", ref: resolvedNode.ref };
+        } catch (err) {
+          if (err instanceof HandsError && err.code === "emergency_stop") {
+            throw err;
+          }
+        }
+      }
+
+      const pt = centerOf(resolvedNode.bounds);
+      if (resolvedSnap.pid || resolvedSnap.window_id || resolvedSnap.app) {
+        await this.driver
+          .call("focus_app", {
+            pid: resolvedSnap.pid || undefined,
+            app: resolvedSnap.pid ? undefined : resolvedSnap.app,
+            window_id: resolvedSnap.window_id,
+            launch: false,
+          })
+          .catch(() => undefined);
+        await sleep(80);
+      }
+      await this.driver.call("click", {
+        x: pt.x,
+        y: pt.y,
+        button,
+        click_count: clickCount,
+        restore_cursor: params.restore_cursor ?? false,
+      });
+      return {
+        method: resolvedNode.role === "OCRText" ? "som_ocr_click" : "synthetic_click",
+        x: pt.x,
+        y: pt.y,
+        ref: resolvedNode.ref,
+      };
+    }
+
+    if (params.x === undefined || params.y === undefined) {
+      throw new HandsError({
+        code: "element_not_found",
+        message: "Provide ref, semantic (label/role), ocr_text, or (x, y) coordinates to click.",
+        retryable: false,
+      });
+    }
+
+    this.safety.assertAppAllowed(params.app);
+    await this.driver.call("click", {
+      x: params.x,
+      y: params.y,
+      button,
+      click_count: clickCount,
+      restore_cursor: params.restore_cursor ?? false,
+    });
+    return { method: "synthetic_click", x: params.x, y: params.y };
+  }
+
+  public async typeText(params: {
+    text: string;
+    ref?: string;
+    snapshot_id?: string;
+    app?: string;
+    window_id?: number;
+    label?: string;
+    role?: string;
+    clear_first?: boolean;
+    method?: "auto" | "clipboard" | "keystrokes";
+    prefer_background?: boolean;
+  }): Promise<{ method: string; length: number; ref?: string }> {
+    const preferBg = params.prefer_background ?? true;
+    let resolvedNode: AxNode | null = null;
+    let resolvedSnap: StoredSnapshot | null = null;
+
+    if (params.ref) {
+      const res = this.snapshots.resolveRef(params.ref, params.snapshot_id);
+      resolvedSnap = res.snapshot;
+      resolvedNode = res.node;
+    } else if (params.label || params.role) {
+      resolvedSnap = await this.takeSnapshot({
+        app: params.app,
+        window_id: params.window_id,
+      });
+      resolvedNode = this.snapshots.findSemantic(resolvedSnap, {
+        app: params.app,
+        window_id: params.window_id,
+        label: params.label,
+        role: params.role,
+      });
+      if (!resolvedNode) {
+        throw new HandsError({
+          code: "element_not_found",
+          message: `Could not find text element matching label="${params.label ?? ""}" role="${params.role ?? ""}".`,
+          retryable: true,
+        });
+      }
+    }
+
+    if (resolvedNode && resolvedSnap) {
+      this.safety.assertAppAllowed(resolvedSnap.app);
+      this.safety.assertElementAllowed(resolvedNode, { isWrite: true });
+
+      const supportsSetValue =
+        preferBg &&
+        resolvedNode.path.length > 0 &&
+        resolvedNode.actions.some(
+          (a) => a === "AXSetValue" || a === "set_value"
+        );
+
+      if (supportsSetValue) {
+        try {
+          await this.driver.call("ax_action", {
+            pid: resolvedSnap.pid,
+            window_id: resolvedSnap.window_id,
+            path: resolvedNode.path,
+            action: "set_value",
+            value: params.text,
+          });
+          return {
+            method: "background_ax_set_value",
+            length: params.text.length,
+            ref: resolvedNode.ref,
+          };
+        } catch (err) {
+          if (err instanceof HandsError && err.code === "emergency_stop") {
+            throw err;
+          }
+        }
+      }
+
+      const pt = centerOf(resolvedNode.bounds);
+      if (resolvedSnap.pid || resolvedSnap.window_id || resolvedSnap.app) {
+        await this.driver
+          .call("focus_app", {
+            pid: resolvedSnap.pid || undefined,
+            app: resolvedSnap.pid ? undefined : resolvedSnap.app,
+            window_id: resolvedSnap.window_id,
+            launch: false,
+          })
+          .catch(() => undefined);
+        await sleep(80);
+      }
+      await this.driver.call("click", { x: pt.x, y: pt.y, button: "left", click_count: 1 });
+      await sleep(60);
+    } else {
+      this.safety.assertAppAllowed(params.app);
+    }
+
+    await this.driver.call("type_text", {
+      text: params.text,
+      method: params.method ?? "auto",
+      clear_first: params.clear_first ?? false,
+    });
+
+    return {
+      method: params.method ?? "auto",
+      length: params.text.length,
+      ref: resolvedNode?.ref,
+    };
+  }
+
+  public async pressKeyOrChord(params: {
+    key?: string;
+    keys?: string[];
+    modifiers?: string[];
+    repeat?: number;
+    delay_ms?: number;
+  }): Promise<unknown> {
+    const repeat = params.repeat ?? 1;
+    const delay_ms = params.delay_ms ?? 35;
+    if (params.keys && params.keys.length > 0) {
+      if (params.keys.length === 1) {
+        return this.driver.call("press_key", {
+          key: params.keys[0],
+          modifiers: params.modifiers ?? [],
+          repeat,
+          delay_ms,
+        });
+      }
+      return this.driver.call("hotkey", { keys: params.keys, repeat, delay_ms });
+    }
+    if (!params.key) {
+      throw new HandsError({
+        code: "internal_error",
+        message: "Provide either `key` (single key) or `keys` (shortcut chord).",
+      });
+    }
+    return this.driver.call("press_key", {
+      key: params.key,
+      modifiers: params.modifiers ?? [],
+      repeat,
+      delay_ms,
+    });
+  }
+
+  public async waitFor(params: {
+    app?: string;
+    window_id?: number;
+    label?: string;
+    role?: string;
+    ocr_text?: string;
+    timeout_ms?: number;
+    poll_ms?: number;
+  }): Promise<{ matched: boolean; elapsed_ms: number; snapshot_id?: string; ref?: string; ocr_match?: unknown }> {
+    const timeoutMs = params.timeout_ms ?? 8000;
+    const pollMs = Math.max(150, params.poll_ms ?? 350);
+    const start = Date.now();
+
+    while (Date.now() - start <= timeoutMs) {
+      if (params.ocr_text) {
+        this.safety.assertAppAllowed(params.app);
+        const ocr = await this.driver.call<OcrResult>("ocr", {
+          app: params.app,
+          window_id: params.window_id,
+          languages: ["zh-Hans", "zh-Hant", "en-US"],
+        });
+        const needle = params.ocr_text.toLowerCase();
+        const hit = ocr.lines.find((l) => l.text.toLowerCase().includes(needle));
+        if (hit) {
+          return {
+            matched: true,
+            elapsed_ms: Date.now() - start,
+            ocr_match: hit,
+          };
+        }
+      } else {
+        const snap = await this.takeSnapshot({
+          app: params.app,
+          window_id: params.window_id,
+        });
+        const hit = this.snapshots.findSemantic(snap, {
+          app: params.app,
+          window_id: params.window_id,
+          label: params.label,
+          role: params.role,
+        });
+        if (hit) {
+          return {
+            matched: true,
+            elapsed_ms: Date.now() - start,
+            snapshot_id: snap.snapshot_id,
+            ref: hit.ref,
+          };
+        }
+      }
+      await sleep(pollMs);
+    }
+
+    throw new HandsError({
+      code: "timeout",
+      message: `wait_for timed out after ${timeoutMs}ms waiting for ${params.ocr_text ? `ocr="${params.ocr_text}"` : `label="${params.label ?? ""}" role="${params.role ?? ""}"`}.`,
+      retryable: true,
+    });
+  }
+
+  public async runBatch(params: {
+    steps: BatchStep[];
+    restore_focus?: boolean;
+    restore_cursor?: boolean;
+    show_hud?: boolean;
+    hud_bounds?: Rect;
+    reset_emergency_stop?: boolean;
+    final_observe?: boolean;
+    final_observe_mode?: ObserveMode;
+    final_observe_delay_ms?: number;
+  }): Promise<BatchResult> {
+    const batchStart = Date.now();
+    const reports: BatchStepReport[] = [];
+    const showHud = params.show_hud ?? true;
+    let savedFocus: FocusState | null = null;
+    let latestSnapshotId: string | undefined;
+    let activeApp: string | undefined = this.snapshots.get()?.app;
+    let activeWindowId: number | undefined = this.snapshots.get()?.window_id;
+    let activeHudBounds: Rect | undefined =
+      params.hud_bounds ?? (await this.inferInitialHudBounds(params.steps));
+
+    if (params.reset_emergency_stop) {
+      await this.driver.call("reset_stop").catch(() => undefined);
+    }
+
+    if (params.restore_focus || params.restore_cursor) {
+      savedFocus = await this.driver
+        .call<FocusState>("capture_focus_state")
+        .catch(() => null);
+    }
+
+    try {
+      for (let i = 0; i < params.steps.length; i++) {
+        const step = params.steps[i]!;
+        const stepStart = Date.now();
+
+        if ("app" in step && step.app) activeApp = step.app;
+        if ("window_id" in step && step.window_id !== undefined) {
+          activeWindowId = step.window_id;
+        }
+
+        if (showHud) {
+          await this.driver
+            .call("hud_show", {
+              bounds: activeHudBounds,
+              status: `Step ${i + 1}/${params.steps.length}: ${this.describeStep(step)} · Esc to stop`,
+              state: step.action === "wait" || step.action === "wait_for" ? "waiting" : "working",
+            })
+            .catch(() => undefined);
+        }
+
+        try {
+          const data = await this.executeStep(step, latestSnapshotId);
+          if (data && typeof data === "object") {
+            const obj = data as {
+              snapshot_id?: unknown;
+              window_bounds?: Rect;
+              bounds?: Rect;
+              window_id?: number;
+              app?: string;
+            };
+            if (typeof obj.snapshot_id === "string") {
+              latestSnapshotId = obj.snapshot_id;
+            }
+            if (typeof obj.app === "string" && obj.app) activeApp = obj.app;
+            if (typeof obj.window_id === "number" && obj.window_id > 0) {
+              activeWindowId = obj.window_id;
+            }
+            const freshBounds = obj.window_bounds ?? obj.bounds;
+            if (freshBounds && !params.hud_bounds) {
+              activeHudBounds = freshBounds;
+            }
+          }
+          reports.push({
+            index: i,
+            action: step.action,
+            ok: true,
+            duration_ms: Date.now() - stepStart,
+            data,
+          });
+        } catch (err) {
+          const handsErr =
+            err instanceof HandsError
+              ? err
+              : new HandsError({
+                  code: "internal_error",
+                  message: err instanceof Error ? err.message : String(err),
+                });
+          reports.push({
+            index: i,
+            action: step.action,
+            ok: false,
+            duration_ms: Date.now() - stepStart,
+            error: handsErr.toJSON(),
+          });
+          return {
+            ok: false,
+            completed_steps: i,
+            total_steps: params.steps.length,
+            total_duration_ms: Date.now() - batchStart,
+            aborted_reason: `${handsErr.code}: ${handsErr.message}`,
+            steps: reports,
+            final_snapshot_id: latestSnapshotId,
+          };
+        }
+      }
+
+      let finalObserve: ObserveResult | undefined;
+      if (params.final_observe) {
+        const delayMs = params.final_observe_delay_ms ?? 300;
+        if (delayMs > 0) await sleep(delayMs);
+        finalObserve = await this.observe({
+          app: activeApp,
+          window_id: activeWindowId,
+          mode: params.final_observe_mode ?? "auto",
+        });
+        latestSnapshotId = finalObserve.snapshot_id;
+      }
+
+      return {
+        ok: true,
+        completed_steps: params.steps.length,
+        total_steps: params.steps.length,
+        total_duration_ms: Date.now() - batchStart,
+        steps: reports,
+        final_snapshot_id: latestSnapshotId,
+        final_observe: finalObserve,
+      };
+    } finally {
+      if (showHud) {
+        await this.driver.call("hud_hide").catch(() => undefined);
+      }
+      if (savedFocus && (params.restore_focus || params.restore_cursor)) {
+        await this.driver
+          .call("restore_focus_state", {
+            pid: params.restore_focus ? savedFocus.pid : undefined,
+            app: params.restore_focus ? savedFocus.app : undefined,
+            cursor: params.restore_cursor ? savedFocus.cursor : undefined,
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+
+  private async inferInitialHudBounds(steps: BatchStep[]): Promise<Rect | undefined> {
+    const latest = this.snapshots.get();
+    if (latest?.window_bounds) return latest.window_bounds;
+
+    const firstApp = steps.find(
+      (s): s is Extract<BatchStep, { app?: string }> =>
+        "app" in s && typeof s.app === "string" && s.app.length > 0
+    )?.app;
+    if (!firstApp) return undefined;
+
+    try {
+      const list = await this.driver.call<ListWindowsResult>("list_windows", { app: firstApp });
+      return list.windows[0]?.bounds;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private describeStep(step: BatchStep): string {
+    switch (step.action) {
+      case "focus_app":
+        return `focus ${step.app ?? "window"}`;
+      case "click":
+      case "double_click":
+      case "right_click":
+        return `${step.action} ${step.ref ?? step.ocr_text ?? step.label ?? `(${step.x},${step.y})`}`;
+      case "type_text":
+        return `type ${step.text.length} chars`;
+      case "hotkey":
+        return `hotkey ${step.keys.join("+")}`;
+      case "press_key":
+      case "key":
+        return `key ${step.keys ? step.keys.join("+") : (step.key ?? "")}`;
+      case "wait_for":
+        return `wait for ${step.ocr_text ?? step.label ?? step.role ?? "UI"}`;
+      default:
+        return step.action;
+    }
+  }
+
+  private async executeStep(
+    step: BatchStep,
+    fallbackSnapshotId?: string
+  ): Promise<unknown> {
+    switch (step.action) {
+      case "focus_app":
+        this.safety.assertAppAllowed(step.app);
+        return this.driver.call<FocusAppResult>("focus_app", {
+          app: step.app,
+          pid: step.pid,
+          window_id: step.window_id,
+          launch: step.launch ?? true,
+        });
+      case "click":
+        return this.clickTarget({
+          ...step,
+          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          button: step.button ?? "left",
+          click_count: step.click_count ?? 1,
+        });
+      case "double_click":
+        return this.clickTarget({
+          ...step,
+          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          button: "left",
+          click_count: 2,
+        });
+      case "right_click":
+        return this.clickTarget({
+          ...step,
+          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          button: "right",
+          click_count: 1,
+        });
+      case "type_text":
+        return this.typeText({
+          ...step,
+          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+        });
+      case "press_key":
+      case "key":
+        return this.pressKeyOrChord({
+          key: step.key,
+          keys: step.keys,
+          modifiers: step.modifiers,
+          repeat: step.repeat,
+          delay_ms: step.delay_ms,
+        });
+      case "hotkey":
+        return this.driver.call("hotkey", {
+          keys: step.keys,
+          repeat: step.repeat ?? 1,
+          delay_ms: step.delay_ms ?? 40,
+        });
+      case "scroll":
+        return this.driver.call("scroll", {
+          x: step.x,
+          y: step.y,
+          delta_x: step.delta_x ?? 0,
+          delta_y: step.delta_y ?? -120,
+          repeat: step.repeat ?? 1,
+          delay_ms: step.delay_ms ?? 35,
+        });
+      case "drag":
+        return this.driver.call("drag", {
+          x1: step.x1,
+          y1: step.y1,
+          x2: step.x2,
+          y2: step.y2,
+          duration_ms: step.duration_ms ?? 250,
+        });
+      case "wait":
+        await sleep(Math.min(30_000, Math.max(0, step.ms)));
+        return { waited_ms: step.ms };
+      case "wait_for":
+        return this.waitFor(step);
+      case "observe":
+        return this.observe(step);
+      case "ax_snapshot": {
+        const snap = await this.takeSnapshot(step);
+        return {
+          snapshot_id: snap.snapshot_id,
+          window_bounds: snap.window_bounds,
+          node_count: snap.nodes.length,
+          compact: SnapshotStore.formatCompact(snap),
+        };
+      }
+      case "ocr":
+        this.safety.assertAppAllowed(step.app);
+        return this.driver.call("ocr", {
+          app: step.app,
+          window_id: step.window_id,
+          languages: step.languages,
+        });
+    }
+  }
+}

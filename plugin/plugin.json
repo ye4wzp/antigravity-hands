@@ -1,0 +1,18 @@
+{
+  "name": "antigravity-hands",
+  "displayName": "Antigravity Hands",
+  "version": "0.5.0",
+  "description": "Cross-platform Computer Use plugin for Google Antigravity (CLI, Desktop App, IDE): Codex-style persistent JS sandbox, accessibility-first control, native OCR, lossless CJK input, Set-of-Marks grounding, HUD glow, and Esc emergency stop.",
+  "author": {
+    "name": "ye4wzp",
+    "url": "https://github.com/ye4wzp"
+  },
+  "homepage": "https://github.com/ye4wzp/antigravity-hands",
+  "repository": "https://github.com/ye4wzp/antigravity-hands",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/antigravity-hands:computer-use Check which desktop windows are open and inspect the active app's UI elements",
+    "/antigravity-hands:computer-use Open Notes, create a new note titled 'Daily Plan', and write 3 checklist items",
+    "/antigravity-hands:computer-use Use hands_script to focus an app, navigate to a specific page, and summarize its content"
+  ]
+}

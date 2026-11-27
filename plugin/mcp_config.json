@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cua": {
+      "command": "npx",
+      "args": ["-y", "antigravity-hands", "mcp"]
+    }
+  }
+}

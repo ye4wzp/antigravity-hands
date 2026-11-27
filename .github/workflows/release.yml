@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: cd drivers/macos && swift build -c release
+      - run: |
+          mkdir -p artifacts
+          cp drivers/macos/.build/release/antigravity-hands-driver-macos artifacts/antigravity-hands-driver-macos-arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-macos-arm64
+          path: artifacts/*
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: cd drivers/windows && dotnet publish -c Release -r win-x64 -o ../../artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-windows-x64
+          path: artifacts/antigravity-hands-driver-windows.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cd drivers/linux && cargo build --release
+      - run: |
+          mkdir -p artifacts
+          cp drivers/linux/target/release/antigravity-hands-driver-linux artifacts/antigravity-hands-driver-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: driver-linux-x64
+          path: artifacts/*
+
+  publish-release:
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

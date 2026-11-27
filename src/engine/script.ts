@@ -1,0 +1,500 @@
+import vm from "node:vm";
+import {
+  HandsError,
+  type FocusAppResult,
+  type FocusState,
+  type IDriverClient,
+  type ListWindowsResult,
+  type ObserveMode,
+  type Rect,
+  type ScreenshotResult,
+  type WindowInfo,
+} from "../types.js";
+import { HandsEngine } from "./batch.js";
+import { SafetyPolicyEngine } from "../safety/policy.js";
+
+export interface ScriptRunOptions {
+  code: string;
+  reset?: boolean;
+  timeout_ms?: number;
+  max_ops?: number;
+  show_hud?: boolean;
+  restore_focus?: boolean;
+  restore_cursor?: boolean;
+  reset_emergency_stop?: boolean;
+}
+
+export interface ScriptRunResult {
+  ok: boolean;
+  duration_ms: number;
+  ops: number;
+  value?: unknown;
+  logs: string[];
+  screenshot?: ScreenshotResult;
+  error?: { code: string; message: string };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Codex `cua_repl`-inspired persistent JavaScript sandbox (`hands_script`).
+ * Runs inside a restricted `node:vm` context (no `process`, `fs`, `require`, `fetch`,
+ * or `eval`/`new Function` codegen) so the model can write stateful async JS with loops
+ * and conditionals while every desktop action remains guarded by SafetyPolicyEngine,
+ * HUD glow, and Esc emergency stop.
+ */
+export class HandsScriptRunner {
+  private persistentState: Record<string, unknown> = {};
+  private activeHudBounds: Rect | undefined;
+  private queue: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    private readonly driver: IDriverClient,
+    private readonly engine: HandsEngine,
+    private readonly safety: SafetyPolicyEngine
+  ) {}
+
+  public resetState(): void {
+    this.persistentState = {};
+    this.activeHudBounds = undefined;
+  }
+
+  public run(options: ScriptRunOptions): Promise<ScriptRunResult> {
+    const next = this.queue.then(() => this.runExclusive(options));
+    this.queue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private async runExclusive(options: ScriptRunOptions): Promise<ScriptRunResult> {
+    const start = Date.now();
+    const timeoutMs = Math.max(1000, Math.min(120_000, options.timeout_ms ?? 30_000));
+    const maxOps = Math.max(1, Math.min(200, options.max_ops ?? 80));
+    const showHud = options.show_hud ?? true;
+
+    if (options.reset) {
+      this.resetState();
+    }
+    if (options.reset_emergency_stop) {
+      await this.driver.call("reset_stop").catch(() => undefined);
+    }
+
+    let savedFocus: FocusState | null = null;
+    if (options.restore_focus || options.restore_cursor) {
+      savedFocus = await this.driver
+        .call<FocusState>("capture_focus_state")
+        .catch(() => null);
+    }
+
+    const logs: string[] = [];
+    let ops = 0;
+    let timedOut = false;
+    let lastScreenshot: ScreenshotResult | undefined;
+
+    const guardOp = async (label: string) => {
+      if (timedOut) {
+        throw new HandsError({
+          code: "timeout",
+          message: `hands_script exceeded timeout of ${timeoutMs}ms`,
+          retryable: true,
+        });
+      }
+      ops += 1;
+      if (ops > maxOps) {
+        throw new HandsError({
+          code: "policy_blocked",
+          message: `hands_script exceeded max_ops limit (${maxOps}) — aborted to prevent runaway loop.`,
+          retryable: false,
+        });
+      }
+      if (showHud) {
+        await this.driver
+          .call("hud_show", {
+            bounds: this.activeHudBounds,
+            status: `Script #${ops}: ${label} · Esc to stop`,
+            state: label.startsWith("wait") ? "waiting" : "working",
+          })
+          .catch(() => undefined);
+      }
+    };
+
+    const normalizeClickArg = (
+      target: string | Record<string, unknown>,
+      overrides?: Record<string, unknown>
+    ): Record<string, unknown> => {
+      if (typeof target === "string") {
+        if (target.startsWith("@")) {
+          return { ref: target, ...overrides };
+        }
+        return { ocr_text: target, ...overrides };
+      }
+      const mapped = { ...target } as Record<string, unknown>;
+      if (typeof mapped.ocr === "string" && !mapped.ocr_text) {
+        mapped.ocr_text = mapped.ocr;
+      }
+      return { ...mapped, ...overrides };
+    };
+
+    const handsApi = {
+      windows: async (app?: string): Promise<WindowInfo[]> => {
+        await guardOp(`windows(${app ?? ""})`);
+        const res = await this.driver.call<ListWindowsResult>("list_windows", {
+          app,
+          include_minimized: true,
+        });
+        return res.windows;
+      },
+
+      focus: async (
+        target: string | { app?: string; pid?: number; window_id?: number; launch?: boolean }
+      ): Promise<FocusAppResult> => {
+        const params = typeof target === "string" ? { app: target, launch: true } : target;
+        this.safety.assertAppAllowed(params.app);
+        await guardOp(`focus(${params.app ?? params.window_id ?? ""})`);
+        const res = await this.driver.call<FocusAppResult>("focus_app", {
+          app: params.app,
+          pid: params.pid,
+          window_id: params.window_id,
+          launch: params.launch ?? true,
+        });
+        if (res.bounds) this.activeHudBounds = res.bounds;
+        return res;
+      },
+
+      observe: async (
+        target?:
+          | string
+          | {
+              app?: string;
+              window_id?: number;
+              mode?: ObserveMode;
+              include_ocr?: boolean;
+              min_ax_nodes?: number;
+            }
+      ) => {
+        const params =
+          typeof target === "string" ? { app: target } : (target ?? {});
+        await guardOp(`observe(${params.app ?? ""})`);
+        const res = await this.engine.observe(params);
+        if (res.window_bounds) this.activeHudBounds = res.window_bounds;
+        const rawLines = res.compact.split("\n");
+        const cleanLines: string[] = [];
+        const seenText = new Set<string>();
+        for (const n of res.nodes) {
+          const t = (n.label || n.value || "").trim();
+          if (t && !seenText.has(t)) {
+            seenText.add(t);
+            cleanLines.push(t);
+          }
+        }
+        const items = res.nodes.map((n) => ({
+          ref: n.ref,
+          role: n.role,
+          label: n.label,
+          value: n.value ?? null,
+        }));
+        return {
+          __hands_observe: true,
+          snapshot_id: res.snapshot_id,
+          strategy: res.strategy,
+          app: res.app,
+          window_id: res.window_id,
+          window_title: res.window_title,
+          window_bounds: res.window_bounds,
+          ax_count: res.ax_count,
+          ocr_count: res.ocr_count,
+          lines: cleanLines,
+          items,
+          text: res.compact,
+          find: (needle: string): string | null => {
+            const low = needle.toLowerCase();
+            const hit = items.find(
+              (it) =>
+                it.label.toLowerCase().includes(low) ||
+                (it.value ?? "").toLowerCase().includes(low)
+            );
+            if (hit) return hit.ref;
+            const line = rawLines.find(
+              (l) => (l.startsWith("@e") || l.startsWith("@m")) && l.toLowerCase().includes(low)
+            );
+            return line ? (line.split(" ")[0] ?? null) : null;
+          },
+          includes: (needle: string): boolean =>
+            res.compact.toLowerCase().includes(needle.toLowerCase()),
+        };
+      },
+
+      screenshot: async (
+        target?:
+          | string
+          | {
+              app?: string;
+              window_id?: number;
+              annotate?: boolean;
+              max_width?: number;
+              format?: "png" | "jpeg";
+            }
+      ) => {
+        const params =
+          typeof target === "string" ? { app: target } : (target ?? {});
+        await guardOp(`screenshot(${params.app ?? ""})`);
+        const { shot, snapshot_id } = await this.engine.takeScreenshot(params);
+        lastScreenshot = shot;
+        return {
+          width: shot.width,
+          height: shot.height,
+          snapshot_id,
+          marks: shot.marks ?? [],
+        };
+      },
+
+      click: async (target: string | Record<string, unknown>) => {
+        const p = normalizeClickArg(target);
+        await guardOp(`click(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
+        return this.engine.clickTarget(p);
+      },
+
+      doubleClick: async (target: string | Record<string, unknown>) => {
+        const p = normalizeClickArg(target, { click_count: 2 });
+        await guardOp(`doubleClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
+        return this.engine.clickTarget(p);
+      },
+
+      rightClick: async (target: string | Record<string, unknown>) => {
+        const p = normalizeClickArg(target, { button: "right" });
+        await guardOp(`rightClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
+        return this.engine.clickTarget(p);
+      },
+
+      type: async (
+        text: string,
+        target?: string | Record<string, unknown>
+      ) => {
+        const extra =
+          typeof target === "string"
+            ? { ref: target }
+            : (target ?? {});
+        await guardOp(`type(${text.length} chars)`);
+        return this.engine.typeText({ text, ...extra });
+      },
+
+      key: async (
+        keyOrChord: string | string[],
+        opts?: { modifiers?: string[]; repeat?: number; delay_ms?: number }
+      ) => {
+        const isChord = Array.isArray(keyOrChord);
+        const desc = isChord ? keyOrChord.join("+") : keyOrChord;
+        const rep = opts?.repeat ?? 1;
+        await guardOp(`key(${desc}${rep > 1 ? ` x${rep}` : ""})`);
+        return this.engine.pressKeyOrChord({
+          key: isChord ? undefined : keyOrChord,
+          keys: isChord ? keyOrChord : undefined,
+          modifiers: opts?.modifiers,
+          repeat: opts?.repeat,
+          delay_ms: opts?.delay_ms,
+        });
+      },
+
+      scroll: async (
+        x: number,
+        y: number,
+        deltaY = -120,
+        opts?: { delta_x?: number; repeat?: number; delay_ms?: number }
+      ) => {
+        const rep = opts?.repeat ?? 1;
+        await guardOp(`scroll(${deltaY}${rep > 1 ? ` x${rep}` : ""})`);
+        return this.driver.call("scroll", {
+          x,
+          y,
+          delta_x: opts?.delta_x ?? 0,
+          delta_y: deltaY,
+          repeat: rep,
+          delay_ms: opts?.delay_ms ?? 35,
+        });
+      },
+
+      drag: async (
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+        durationMs = 250
+      ) => {
+        await guardOp("drag");
+        return this.driver.call("drag", { x1, y1, x2, y2, duration_ms: durationMs });
+      },
+
+      wait: async (ms: number) => {
+        const clamped = Math.min(30_000, Math.max(0, ms));
+        await guardOp(`wait(${clamped}ms)`);
+        await sleep(clamped);
+      },
+
+      waitFor: async (opts: {
+        app?: string;
+        window_id?: number;
+        label?: string;
+        role?: string;
+        ocr_text?: string;
+        timeout_ms?: number;
+        poll_ms?: number;
+      }) => {
+        await guardOp(`waitFor(${opts.ocr_text ?? opts.label ?? opts.role ?? "UI"})`);
+        return this.engine.waitFor(opts);
+      },
+    };
+
+    const sandbox = {
+      hands: handsApi,
+      state: this.persistentState,
+      log: (...args: unknown[]) => {
+        const line = args
+          .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+          .join(" ");
+        logs.push(line.slice(0, 400));
+        if (logs.length > 40) logs.shift();
+      },
+    };
+
+    const context = vm.createContext(sandbox, {
+      name: "antigravity-hands-script",
+      codeGeneration: { strings: false, wasm: false },
+    });
+
+    const wrappedSource = `(async () => {\n"use strict";\n${options.code}\n})()`;
+
+    let timeoutHandle: NodeJS.Timeout | undefined;
+    try {
+      const script = new vm.Script(wrappedSource, { filename: "hands_script.js" });
+      const execPromise = script.runInContext(context, {
+        timeout: Math.min(timeoutMs, 10_000),
+      }) as Promise<unknown>;
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(() => {
+          timedOut = true;
+          reject(
+            new HandsError({
+              code: "timeout",
+              message: `hands_script timed out after ${timeoutMs}ms`,
+              retryable: true,
+            })
+          );
+        }, timeoutMs);
+      });
+
+      const value = await Promise.race([execPromise, timeoutPromise]);
+      return {
+        ok: true,
+        duration_ms: Date.now() - start,
+        ops,
+        value,
+        logs,
+        screenshot: lastScreenshot,
+      };
+    } catch (err) {
+      const payload =
+        err instanceof HandsError
+          ? { code: String(err.code), message: err.message }
+          : {
+              code: "script_error",
+              message: err instanceof Error ? err.message : String(err),
+            };
+      return {
+        ok: false,
+        duration_ms: Date.now() - start,
+        ops,
+        logs,
+        screenshot: lastScreenshot,
+        error: payload,
+      };
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      if (showHud) {
+        await this.driver.call("hud_hide").catch(() => undefined);
+      }
+      if (savedFocus && (options.restore_focus || options.restore_cursor)) {
+        await this.driver
+          .call("restore_focus_state", {
+            pid: options.restore_focus ? savedFocus.pid : undefined,
+            app: options.restore_focus ? savedFocus.app : undefined,
+            cursor: options.restore_cursor ? savedFocus.cursor : undefined,
+          })
+          .catch(() => undefined);
+      }
+    }
+  }
+}
+
+function sanitizeScriptValueForOutput(val: unknown): unknown {
+  if (val === null || val === undefined || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(sanitizeScriptValueForOutput);
+
+  const obj = val as Record<string, unknown>;
+  // Prevent nested observe objects (e.g. `{ p30: obs30, p31: obs31 }`) from dumping redundant
+  // multi-KB `text` + `items` + `lines` blobs and spilling agy output to output.txt.
+  if (obj.__hands_observe === true) {
+    return {
+      snapshot_id: obj.snapshot_id,
+      app: obj.app,
+      window_id: obj.window_id,
+      window_title: obj.window_title,
+      strategy: obj.strategy,
+      lines: Array.isArray(obj.lines) ? obj.lines.slice(0, 60) : [],
+    };
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    out[k] = sanitizeScriptValueForOutput(v);
+  }
+  return out;
+}
+
+const MAX_SCRIPT_OUTPUT_CHARS = 5600;
+
+export function formatScriptResultCompact(res: ScriptRunResult): string {
+  const header = `script: ${res.ok ? "OK" : "FAILED"} (${res.ops} ops, ${res.duration_ms}ms)`;
+  const parts: string[] = [header];
+
+  if (res.logs.length > 0) {
+    parts.push(`[LOGS]\n${res.logs.join("\n")}`);
+  }
+
+  if (!res.ok && res.error) {
+    parts.push(`[ERROR] ${res.error.code}: ${res.error.message}`);
+  } else if (res.value !== undefined) {
+    if (
+      typeof res.value === "object" &&
+      res.value !== null &&
+      (res.value as Record<string, unknown>).__hands_observe === true
+    ) {
+      const obs = res.value as {
+        strategy?: string;
+        ax_count?: number;
+        ocr_count?: number;
+        text: string;
+      };
+      parts.push(
+        `[RETURN]\n${obs.strategy ? `strategy: ${obs.strategy} (ax=${obs.ax_count ?? 0}, ocr=${obs.ocr_count ?? 0})\n` : ""}${obs.text}`
+      );
+    } else if (typeof res.value === "string") {
+      parts.push(`[RETURN]\n${res.value}`);
+    } else {
+      parts.push(`[RETURN]\n${JSON.stringify(sanitizeScriptValueForOutput(res.value))}`);
+    }
+  }
+
+  const joined = parts.join("\n");
+  if (joined.length > MAX_SCRIPT_OUTPUT_CHARS) {
+    return (
+      joined.slice(0, MAX_SCRIPT_OUTPUT_CHARS) +
+      `\n...(truncated ${joined.length - MAX_SCRIPT_OUTPUT_CHARS} chars; return obs.lines.slice(...) or specific fields for full detail)`
+    );
+  }
+  return joined;
+}

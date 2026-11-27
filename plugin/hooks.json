@@ -1,0 +1,11 @@
+{
+  "antigravity-hands-cleanup": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "npx -y antigravity-hands hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

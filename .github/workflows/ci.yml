@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  core-ts:
+    name: TypeScript Core & MCP Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci || npm install
+      - run: npm run typecheck
+      - run: npm test
+
+  driver-macos:
+    name: macOS Swift Driver (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci || npm install
+      - run: npm run build:all
+      - name: Smoke test macOS driver health
+        run: |
+          printf '{"id":"ci-1","method":"health"}\n' | ./bin/antigravity-hands-driver-macos
+
+  driver-windows:
+    name: Windows C# Driver (.NET 8)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build Windows driver
+        working-directory: drivers/windows
+        run: dotnet build -c Release
+
+  driver-linux:
+    name: Linux Rust Driver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Linux driver
+        working-directory: drivers/linux
+        run: cargo build --release
+      - name: Smoke test Linux driver health
+        run: |
+          printf '{"id":"ci-1","method":"health"}\n' | ./drivers/linux/target/release/antigravity-hands-driver-linux

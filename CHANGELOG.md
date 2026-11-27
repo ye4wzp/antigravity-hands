@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to **Antigravity Hands** are documented here.
+
+## [0.5.0] - 2026-11-27
+- **macOS In-Memory `ScreenCaptureKit`**: Upgraded silent window capture & OCR from shelling out to `screencapture` temp PNG files to native macOS 14+ `SCScreenshotManager.captureImage` in-memory frames (with seamless `screencapture -l` fallback).
+- **Compact `hands_script` Returns**: Added `obs.lines` (deduplicated text array) and `obs.items` (`{ref, role, label, value}`) to `hands.observe()` inside scripts, plus automatic nested-observe compaction and output length capping to prevent host temp-file spill (`output.txt`).
+- **Open-Source Showcase**: Added live Set-of-Marks visual demo (`docs/media/som-demo.png`) and full v0.5.0 documentation.
+
+## [0.4.0] - 2026-11-27
+- **Codex-Style Persistent JS Sandbox (`hands_script`)**: Added zero-dependency `node:vm` async JavaScript sandbox with `hands` API, cross-turn persistent `state`, FIFO serial execution queue, `max_ops` & timeout guardrails, and full safety/HUD/`Esc` enforcement.
+- **Native High-Speed `repeat`**: Added native `repeat` + `delay_ms` bursting on `key` and `scroll` across macOS, Windows, and Linux with per-step `Esc` abort checks.
+- **Fast Compact Outputs & JPEG Default**: Switched `hands_screenshot` default to compact JPEG (`max_width: 1024`) and single-line compact formatting for `marks`, `hands_batch`, and `hands_status`.
+
+## [0.3.0] - 2026-11-27
+- **4-Step Smart macOS `focus_app`**: Added `unhide` → `activate` → `AXMinimized=false` + `AXRaise` → LaunchServices reopen/launch, returning fresh `window_id` and `bounds`.
+- **Blank/Black Frame Guard**: Added `<0.2ms` 16×16 sampling check returning `window_not_visible` instead of passing black minimized frames to the model.
+- **Lean 12-Tool Surface + Compact `hands_list_windows`**: Grouped `[VISIBLE]` & `[MINIMIZED / OTHER SPACE]` windows in one compact call (~85% smaller); shortened MCP namespace to `antigravity-hands_cua/*`.
+- **Apple Silicon Codesign Fix**: Updated `build:macos` to unlink before copy + ad-hoc `codesign --force --sign -` to avoid kernel inode signature `SIGKILL`.
+
+## [0.2.0] - 2026-11-27
+- **Hybrid `hands_observe` + Set-of-Marks (`annotate: true`)**: Added AX + native offline Chinese/English OCR fusion, numbered SoM badge rendering (`@m1..@mN`), and direct `ocr_text` clicks with destructive-action safety checks.
+- **Full Windows & Linux Drivers**: Implemented Windows UIA tree + `WDA_EXCLUDEFROMCAPTURE` click-through HUD + `WH_KEYBOARD_LL` `Esc` hook, and Linux window/clipboard/screenshot/`tesseract` OCR support.
+- **Live `<1ms` Stop Hook (`SIGUSR1`)**: Added PID registration and `SIGUSR1` signaling so Antigravity `Stop` hooks immediately hide HUDs and release modifier keys.
+
+## [0.1.0] - 2026-11-27
+- Initial cross-platform TypeScript MCP Core, SafetyPolicyEngine, SnapshotStore, BatchEngine, macOS Swift driver, and native Antigravity plugin bundle.

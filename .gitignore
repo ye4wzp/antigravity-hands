@@ -1,0 +1,17 @@
+node_modules/
+dist/
+dist-test/
+bin/
+.DS_Store
+*.log
+
+# Swift (macOS driver)
+drivers/macos/.build/
+drivers/macos/.swiftpm/
+
+# .NET (Windows driver)
+drivers/windows/bin/
+drivers/windows/obj/
+
+# Rust (Linux driver)
+drivers/linux/target/
