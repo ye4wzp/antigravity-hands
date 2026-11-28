@@ -36,6 +36,7 @@ export interface TelemetryFrameMeta {
   annotated: boolean;
   marks_count: number;
   click_point?: { x: number; y: number };
+  is_live?: boolean;
 }
 
 export interface TelemetryDriverInfo {
@@ -193,6 +194,12 @@ export class TelemetryStore {
     try {
       const state = this.readState();
       if (frameId && isSafeFrameId(frameId)) {
+        if (state.latest_frame?.id === frameId && fs.existsSync(this.framePath)) {
+          return {
+            buffer: fs.readFileSync(this.framePath),
+            mimeType: state.latest_frame.mime_type ?? "image/jpeg",
+          };
+        }
         const histFile = path.join(this.framesDir, `${frameId}.bin`);
         if (fs.existsSync(histFile)) {
           const meta = state.frame_history.find((f) => f.id === frameId);
@@ -400,14 +407,19 @@ export class TelemetryStore {
 
   public recordFrame(
     meta: Omit<TelemetryFrameMeta, "id" | "ts">,
-    dataBase64: string
+    dataBase64: string,
+    options?: { saveToHistory?: boolean; updateCurrentApp?: boolean }
   ): TelemetryFrameMeta | null {
     if (!this.enabled) return null;
     try {
+      const saveToHistory = options?.saveToHistory !== false;
+      const updateCurrentApp = options?.updateCurrentApp !== false;
       const buf = Buffer.from(dataBase64, "base64");
-      const frameId = `fr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const frameId = `${saveToHistory ? "fr" : "lv"}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       atomicWrite(this.framePath, buf);
-      atomicWrite(path.join(this.framesDir, `${frameId}.bin`), buf);
+      if (saveToHistory) {
+        atomicWrite(path.join(this.framesDir, `${frameId}.bin`), buf);
+      }
 
       const frameMeta: TelemetryFrameMeta = {
         ...meta,
@@ -416,14 +428,20 @@ export class TelemetryStore {
       };
       const updated = this.update((s) => {
         s.latest_frame = frameMeta;
-        s.frame_history.push(frameMeta);
-        if (s.frame_history.length > MAX_FRAME_HISTORY) {
-          s.frame_history = s.frame_history.slice(-MAX_FRAME_HISTORY);
+        if (saveToHistory) {
+          s.frame_history.push(frameMeta);
+          if (s.frame_history.length > MAX_FRAME_HISTORY) {
+            s.frame_history = s.frame_history.slice(-MAX_FRAME_HISTORY);
+          }
         }
-        if (meta.app) s.current_app = meta.app;
-        if (meta.window_title) s.current_window_title = meta.window_title;
+        if (updateCurrentApp) {
+          if (meta.app) s.current_app = meta.app;
+          if (meta.window_title) s.current_window_title = meta.window_title;
+        }
       });
-      this.pruneOldFrameFiles(updated.frame_history);
+      if (saveToHistory) {
+        this.pruneOldFrameFiles(updated.frame_history);
+      }
       return frameMeta;
     } catch {
       return null;

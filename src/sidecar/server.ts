@@ -124,12 +124,28 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
+export interface LiveStreamStatus {
+  enabled: boolean;
+  streaming: boolean;
+  interval_ms: number;
+  target_app: string | null;
+  target_window_id: number | null;
+  pinned: boolean;
+  frames_streamed: number;
+  last_capture_ms: number | null;
+  last_error: string | null;
+}
+
 export interface HandsSidecarOptions {
   port?: number;
   token?: string;
   telemetry?: TelemetryStore;
   driverFactory?: () => IDriverClient;
   writeServerInfo?: boolean;
+  liveStream?: boolean;
+  liveActiveIntervalMs?: number;
+  liveIdleIntervalMs?: number;
+  liveMaxWidth?: number;
 }
 
 export class HandsSidecarServer {
@@ -141,6 +157,9 @@ export class HandsSidecarServer {
   private readonly sseClients = new Set<ServerResponse>();
   private readonly preloadJs: string;
   private readonly uiHtml: string;
+  private readonly liveActiveIntervalMs: number;
+  private readonly liveIdleIntervalMs: number;
+  private readonly liveMaxWidth: number;
 
   private server: Server | null = null;
   private boundPort = 0;
@@ -148,8 +167,22 @@ export class HandsSidecarServer {
   private watcher: fs.FSWatcher | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
+  private liveTimer: ReturnType<typeof setTimeout> | null = null;
   private lastBroadcastKey = "";
   private serverInfoPath: string | null = null;
+
+  private stopped = false;
+  private liveStreamEnabled: boolean;
+  private liveCaptureInFlight = false;
+  private livePinnedApp: string | null = null;
+  private livePinnedWindowId: number | null = null;
+  private liveFramesStreamed = 0;
+  private liveLastCaptureMs: number | null = null;
+  private liveLastError: string | null = null;
+  private lastLiveBuffer: Buffer | null = null;
+  private lastLiveTargetKey = "";
+  private lastActionEventId = "";
+  private lastActionAt = 0;
 
   constructor(options?: HandsSidecarOptions) {
     const envPort = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT
@@ -165,6 +198,10 @@ export class HandsSidecarServer {
     this.telemetry = options?.telemetry ?? new TelemetryStore();
     this.driverFactory = options?.driverFactory ?? (() => new StdioDriverClient());
     this.writeServerInfo = options?.writeServerInfo ?? !process.env.NODE_TEST_CONTEXT;
+    this.liveStreamEnabled = options?.liveStream ?? !process.env.NODE_TEST_CONTEXT;
+    this.liveActiveIntervalMs = Math.max(50, options?.liveActiveIntervalMs ?? 750);
+    this.liveIdleIntervalMs = Math.max(80, options?.liveIdleIntervalMs ?? 2200);
+    this.liveMaxWidth = Math.max(320, options?.liveMaxWidth ?? 960);
     this.preloadJs = loadHostPreloadJs();
     this.uiHtml = loadUiHtml();
   }
@@ -182,6 +219,7 @@ export class HandsSidecarServer {
       };
     }
 
+    this.stopped = false;
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res).catch((err) => {
         if (!res.headersSent) {
@@ -242,6 +280,8 @@ export class HandsSidecarServer {
   }
 
   public async stop(): Promise<void> {
+    this.stopped = true;
+    this.clearLiveTimer();
     if (this.watcher) {
       try {
         this.watcher.close();
@@ -315,18 +355,210 @@ export class HandsSidecarServer {
     res.end(JSON.stringify(payload));
   }
 
+  private getLiveStreamStatus(state: TelemetryState): LiveStreamStatus {
+    const pinned = this.livePinnedApp !== null;
+    const targetApp = pinned ? this.livePinnedApp : state.current_app;
+    const targetWindowId = pinned ? this.livePinnedWindowId : state.current_window_id;
+    const isPermError = Boolean(
+      this.liveLastError && /permission|screen.?recording|denied|not granted/i.test(this.liveLastError)
+    );
+    const recentlyActive =
+      state.active || (this.lastActionAt > 0 && Date.now() - this.lastActionAt < 8000);
+    const intervalMs = isPermError
+      ? 10_000
+      : recentlyActive
+        ? this.liveActiveIntervalMs
+        : this.liveIdleIntervalMs;
+    return {
+      enabled: this.liveStreamEnabled,
+      streaming: !this.stopped && this.liveStreamEnabled && this.sseClients.size > 0,
+      interval_ms: intervalMs,
+      target_app: targetApp ?? null,
+      target_window_id: targetWindowId ?? null,
+      pinned,
+      frames_streamed: this.liveFramesStreamed,
+      last_capture_ms: this.liveLastCaptureMs,
+      last_error: this.liveLastError,
+    };
+  }
+
   private formatStatePayload(state: TelemetryState) {
     return {
       server_version: getPackageVersion(),
       state,
+      live_stream: this.getLiveStreamStatus(state),
     };
   }
 
+  private makeBroadcastKey(state: TelemetryState): string {
+    return [
+      state.version,
+      state.updated_at,
+      state.latest_frame?.id ?? "",
+      this.liveStreamEnabled ? "1" : "0",
+      this.sseClients.size > 0 ? "1" : "0",
+      this.livePinnedApp ?? "",
+      this.livePinnedWindowId ?? "",
+      this.liveFramesStreamed,
+      this.liveLastError ?? "",
+    ].join(":");
+  }
+
+  private clearLiveTimer(): void {
+    if (this.liveTimer) {
+      clearTimeout(this.liveTimer);
+      this.liveTimer = null;
+    }
+  }
+
+  private scheduleLiveTick(delayMs: number): void {
+    this.clearLiveTimer();
+    if (this.stopped || !this.liveStreamEnabled || this.sseClients.size === 0) {
+      return;
+    }
+    this.liveTimer = setTimeout(() => {
+      this.liveTimer = null;
+      void this.captureLiveFrameOnce();
+    }, Math.max(40, delayMs));
+    this.liveTimer.unref?.();
+  }
+
+  private async captureLiveFrameOnce(): Promise<void> {
+    if (this.stopped || !this.liveStreamEnabled || this.sseClients.size === 0) {
+      return;
+    }
+    if (this.liveCaptureInFlight) {
+      return;
+    }
+    this.liveCaptureInFlight = true;
+    const started = Date.now();
+    try {
+      const state = this.telemetry.readState();
+
+      // Keep explicit Set-of-Marks overlays visible briefly unless a newer desktop action landed.
+      if (state.latest_frame?.annotated && !state.latest_frame.is_live) {
+        const frameTs = Date.parse(state.latest_frame.ts);
+        const ageMs = Number.isFinite(frameTs) ? Date.now() - frameTs : Infinity;
+        if (ageMs >= 0 && ageMs < 6000 && this.lastActionAt <= frameTs) {
+          return;
+        }
+      }
+
+      const pinned = this.livePinnedApp !== null;
+      const targetApp = (pinned ? this.livePinnedApp : state.current_app) ?? undefined;
+      const targetWindowId = (pinned ? this.livePinnedWindowId : state.current_window_id) ?? undefined;
+
+      const grab = async (app?: string, windowId?: number): Promise<ScreenshotResult> =>
+        this.getDriver().call<ScreenshotResult>("screenshot", {
+          app,
+          window_id: windowId,
+          annotate: false,
+          format: "jpeg",
+          max_width: this.liveMaxWidth,
+        });
+
+      let shot: ScreenshotResult;
+      try {
+        shot = await grab(targetApp, targetWindowId);
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+        const isStaleWin =
+          /window_not_found|not found|blank\/black|not visible|no matching/i.test(msg);
+        if (targetWindowId !== undefined && isStaleWin) {
+          if (pinned) this.livePinnedWindowId = null;
+          shot = await grab(targetApp, undefined);
+        } else if (targetApp && !pinned && isStaleWin) {
+          shot = await grab(undefined, undefined);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      if (this.stopped) return;
+
+      const hadError = this.liveLastError !== null;
+      this.liveLastError = null;
+      this.liveLastCaptureMs = Date.now() - started;
+
+      const buf = Buffer.from(shot.data_base64, "base64");
+      const resolvedApp = shot.app ?? targetApp ?? "Desktop";
+      const targetKey = `${resolvedApp}:${shot.window_id ?? ""}`;
+      const isDuplicate =
+        this.lastLiveBuffer !== null &&
+        this.lastLiveBuffer.length === buf.length &&
+        this.lastLiveBuffer.equals(buf) &&
+        this.lastLiveTargetKey === targetKey &&
+        Boolean(state.latest_frame) &&
+        !state.latest_frame?.annotated;
+
+      if (isDuplicate) {
+        if (hadError) {
+          this.broadcastNow(this.telemetry.readState());
+        }
+        return;
+      }
+
+      this.lastLiveBuffer = buf;
+      this.lastLiveTargetKey = targetKey;
+      this.liveFramesStreamed += 1;
+
+      this.telemetry.recordFrame(
+        {
+          app: resolvedApp,
+          window_title: resolvedApp,
+          mime_type: shot.mime_type,
+          width: shot.width,
+          height: shot.height,
+          logical_bounds: shot.logical_bounds,
+          annotated: false,
+          marks_count: 0,
+          is_live: true,
+        },
+        shot.data_base64,
+        { saveToHistory: false, updateCurrentApp: false }
+      );
+      this.broadcastNow(this.telemetry.readState());
+    } catch (err) {
+      if (this.stopped) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg !== this.liveLastError) {
+        this.liveLastError = msg;
+        this.broadcastNow(this.telemetry.readState());
+      }
+    } finally {
+      this.liveCaptureInFlight = false;
+      if (!this.stopped && this.liveStreamEnabled && this.sseClients.size > 0) {
+        const nextDelay = this.getLiveStreamStatus(this.telemetry.readState()).interval_ms;
+        this.scheduleLiveTick(nextDelay);
+      }
+    }
+  }
+
   private startWatchingTelemetry(): void {
+    const initialState = this.telemetry.readState();
+    const initialAction = [...initialState.events]
+      .reverse()
+      .find((ev) => ev.tool !== "console_capture" && ev.tool !== "console_capture_som");
+    if (initialAction) {
+      this.lastActionEventId = initialAction.id;
+    }
+
     const checkAndBroadcast = () => {
       if (this.sseClients.size === 0) return;
       const state = this.telemetry.readState();
-      const key = `${state.version}:${state.updated_at}:${state.latest_frame?.id ?? ""}`;
+
+      const latestAction = [...state.events]
+        .reverse()
+        .find((ev) => ev.tool !== "console_capture" && ev.tool !== "console_capture_som");
+      if (latestAction && latestAction.id !== this.lastActionEventId) {
+        this.lastActionEventId = latestAction.id;
+        this.lastActionAt = Date.now();
+        if (this.liveStreamEnabled && !this.liveCaptureInFlight) {
+          this.scheduleLiveTick(180);
+        }
+      }
+
+      const key = this.makeBroadcastKey(state);
       if (key === this.lastBroadcastKey) return;
       this.lastBroadcastKey = key;
       const msg = `data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`;
@@ -340,6 +572,9 @@ export class HandsSidecarServer {
         } catch {
           this.sseClients.delete(client);
         }
+      }
+      if (this.sseClients.size === 0) {
+        this.clearLiveTimer();
       }
     };
 
@@ -369,12 +604,15 @@ export class HandsSidecarServer {
           this.sseClients.delete(client);
         }
       }
+      if (this.sseClients.size === 0) {
+        this.clearLiveTimer();
+      }
     }, 15_000);
     this.pingTimer.unref?.();
   }
 
   private broadcastNow(state: TelemetryState): void {
-    this.lastBroadcastKey = `${state.version}:${state.updated_at}:${state.latest_frame?.id ?? ""}`;
+    this.lastBroadcastKey = this.makeBroadcastKey(state);
     if (this.sseClients.size === 0) return;
     const msg = `data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`;
     for (const client of this.sseClients) {
@@ -387,6 +625,9 @@ export class HandsSidecarServer {
       } catch {
         this.sseClients.delete(client);
       }
+    }
+    if (this.sseClients.size === 0) {
+      this.clearLiveTimer();
     }
   }
 
@@ -450,15 +691,55 @@ export class HandsSidecarServer {
         Connection: "keep-alive",
         "X-Accel-Buffering": "no",
       });
+      this.sseClients.add(res);
       const state = this.telemetry.readState();
       res.write(`data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`);
-      this.sseClients.add(res);
+      if (this.liveStreamEnabled && !this.liveCaptureInFlight && !this.liveTimer) {
+        this.scheduleLiveTick(100);
+      }
       const cleanup = () => {
         this.sseClients.delete(res);
+        if (this.sseClients.size === 0) {
+          this.clearLiveTimer();
+        }
       };
       req.once("close", cleanup);
       res.once("close", cleanup);
       res.once("error", cleanup);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/live") {
+      const body = await readJsonBody(req);
+      if (body.auto_follow === true) {
+        this.livePinnedApp = null;
+        this.livePinnedWindowId = null;
+        this.lastLiveBuffer = null;
+      } else if (typeof body.app === "string" && body.app.trim()) {
+        this.livePinnedApp = body.app.trim();
+        this.livePinnedWindowId = typeof body.window_id === "number" ? body.window_id : null;
+        this.lastLiveBuffer = null;
+        if (body.enabled !== false) {
+          this.liveStreamEnabled = true;
+        }
+      }
+      if (typeof body.enabled === "boolean") {
+        this.liveStreamEnabled = body.enabled;
+      }
+      this.liveLastError = null;
+      if (!this.liveStreamEnabled) {
+        this.clearLiveTimer();
+      } else if (this.sseClients.size > 0) {
+        this.lastLiveBuffer = null;
+        this.scheduleLiveTick(60);
+      }
+      const state = this.telemetry.readState();
+      this.broadcastNow(state);
+      this.sendJson(res, {
+        ok: true,
+        live_stream: this.getLiveStreamStatus(state),
+        state,
+      });
       return;
     }
 
@@ -584,6 +865,7 @@ export class HandsSidecarServer {
           },
           shot.data_base64
         );
+        this.lastLiveBuffer = null;
 
         const state = this.telemetry.recordEvent({
           tool: annotate ? "console_capture_som" : "console_capture",

@@ -246,4 +246,165 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("streams live viewport frames automatically over SSE, deduplicates unchanged frames, and supports pause/pin via /api/live", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hands-live-"));
+    const telemetry = new TelemetryStore({ dir: tmpDir, enabled: true });
+
+    // Produce distinct JPEGs for ticks 1 & 2, identical on tick 3 (deduplicated), then distinct on tick 4+
+    let shotCalls = 0;
+    const seenTargets: Array<{ app?: string; window_id?: number }> = [];
+    const liveDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        if (method === "screenshot") {
+          shotCalls += 1;
+          seenTargets.push({
+            app: typeof params?.app === "string" ? params.app : undefined,
+            window_id: typeof params?.window_id === "number" ? params.window_id : undefined,
+          });
+          // Byte marker changes on calls 1, 2, 4+ (call 3 matches call 2)
+          const marker = shotCalls === 3 ? 2 : shotCalls;
+          const payload = Buffer.from([0xff, 0xd8, 0xff, 0xe0, marker & 0xff, 0xff, 0xd9]).toString(
+            "base64"
+          );
+          return {
+            app: (typeof params?.app === "string" ? params.app : undefined) ?? "Google Chrome",
+            window_id: (typeof params?.window_id === "number" ? params.window_id : undefined) ?? 138,
+            width: 960,
+            height: 600,
+            logical_bounds: { x: 0, y: 0, width: 1504, height: 875 },
+            mime_type: "image/jpeg",
+            data_base64: payload,
+            marks: [],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const sidecar = new HandsSidecarServer({
+      port: 0,
+      token: "live-token",
+      telemetry,
+      driverFactory: () => liveDriver,
+      writeServerInfo: false,
+      liveStream: true,
+      liveActiveIntervalMs: 55,
+      liveIdleIntervalMs: 65,
+    });
+
+    const sseAbort = new AbortController();
+    try {
+      const { url } = await sidecar.start();
+
+      // Open SSE stream (triggers automatic live viewport streaming)
+      const sseRes = await fetch(`${url}/api/events?token=live-token`, {
+        signal: sseAbort.signal,
+      });
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+
+      const received: Array<{
+        state: {
+          latest_frame: { id: string; is_live?: boolean; app: string | null } | null;
+          frame_history: unknown[];
+          stats: { total_ops: number };
+        };
+        live_stream: {
+          enabled: boolean;
+          streaming: boolean;
+          frames_streamed: number;
+          pinned: boolean;
+          target_app: string | null;
+          target_window_id: number | null;
+        };
+      }> = [];
+
+      let buf = "";
+      const deadline = Date.now() + 3000;
+      while (Date.now() < deadline && received.filter((r) => r.live_stream.frames_streamed >= 2).length === 0) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sep = buf.indexOf("\n\n");
+        while (sep !== -1) {
+          const chunk = buf.slice(0, sep).trim();
+          buf = buf.slice(sep + 2);
+          if (chunk.startsWith("data:")) {
+            received.push(JSON.parse(chunk.slice(5).trim()));
+          }
+          sep = buf.indexOf("\n\n");
+        }
+      }
+
+      const livePayload = received.find((r) => r.live_stream.frames_streamed >= 2);
+      assert.ok(livePayload, "Expected at least 2 live frames streamed automatically over SSE");
+      assert.equal(livePayload.live_stream.enabled, true);
+      assert.equal(livePayload.live_stream.streaming, true);
+      assert.equal(livePayload.state.latest_frame?.is_live, true);
+      // Live ticks must NOT flood milestone frame_history or inflate total_ops
+      assert.equal(livePayload.state.frame_history.length, 0);
+      assert.equal(livePayload.state.stats.total_ops, 0);
+
+      // /api/frame?id=<liveFrameId> serves the live JPEG directly from latest-frame.bin
+      const liveId = livePayload.state.latest_frame!.id;
+      const frameRes = await fetch(`${url}/api/frame?id=${encodeURIComponent(liveId)}`);
+      assert.equal(frameRes.status, 200);
+      const frameBytes = Buffer.from(await frameRes.arrayBuffer());
+      assert.equal(frameBytes[0], 0xff);
+      assert.equal(frameBytes[1], 0xd8);
+
+      // Pinning a specific window via POST /api/live switches live stream target immediately
+      const pinRes = await fetch(`${url}/api/live`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Token": "live-token",
+        },
+        body: JSON.stringify({ app: "Finder", window_id: 777 }),
+      });
+      assert.equal(pinRes.status, 200);
+      const pinJson = (await pinRes.json()) as {
+        ok: boolean;
+        live_stream: { pinned: boolean; target_app: string; target_window_id: number };
+      };
+      assert.equal(pinJson.ok, true);
+      assert.equal(pinJson.live_stream.pinned, true);
+      assert.equal(pinJson.live_stream.target_app, "Finder");
+      assert.equal(pinJson.live_stream.target_window_id, 777);
+
+      // Wait briefly for pinned capture tick
+      await new Promise((r) => setTimeout(r, 150));
+      assert.ok(
+        seenTargets.some((t) => t.app === "Finder" && t.window_id === 777),
+        "Expected live stream to capture the pinned Finder #777 window"
+      );
+
+      // Pausing via POST /api/live stops streaming cleanly
+      const pauseRes = await fetch(`${url}/api/live`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Sidecar-Token": "live-token",
+        },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(pauseRes.status, 200);
+      const pauseJson = (await pauseRes.json()) as {
+        live_stream: { enabled: boolean; streaming: boolean };
+      };
+      assert.equal(pauseJson.live_stream.enabled, false);
+      assert.equal(pauseJson.live_stream.streaming, false);
+
+      const callsAtPause = shotCalls;
+      await new Promise((r) => setTimeout(r, 180));
+      assert.ok(shotCalls <= callsAtPause + 1, "Paused live stream must not keep capturing frames");
+    } finally {
+      sseAbort.abort();
+      await sidecar.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

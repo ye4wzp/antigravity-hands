@@ -212,6 +212,76 @@
         color: var(--accent);
       }
 
+      .btn-live-on {
+        background: var(--emerald-soft);
+        border-color: rgba(34, 197, 94, 0.45);
+        color: #4ade80;
+        font-weight: 600;
+      }
+
+      .btn-live-off {
+        background: var(--surface-2);
+        border-color: var(--border);
+        color: var(--fg-muted);
+      }
+
+      .live-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-family: var(--mono);
+        font-size: 9.5px;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--emerald-soft);
+        border: 1px solid rgba(34, 197, 94, 0.4);
+        color: #4ade80;
+      }
+
+      .live-badge.paused {
+        background: var(--surface-2);
+        border-color: var(--border);
+        color: var(--fg-muted);
+      }
+
+      .live-error-bar {
+        display: none;
+        padding: 6px 11px;
+        border-top: 1px solid rgba(245, 158, 11, 0.3);
+        background: var(--amber-soft);
+        color: #fcd34d;
+        font-size: 11px;
+        line-height: 1.35;
+      }
+
+      .live-error-bar.visible {
+        display: block;
+      }
+
+      .pin-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--indigo-soft);
+        border: 1px solid rgba(129, 140, 248, 0.38);
+        color: #a5b4fc;
+        font-family: var(--mono);
+        font-size: 10.5px;
+      }
+
+      .pin-chip button {
+        background: transparent;
+        border: none;
+        color: inherit;
+        padding: 0 2px;
+        font-size: 12px;
+        line-height: 1;
+      }
+
       /* Emergency banner */
       .stop-banner {
         display: none;
@@ -816,7 +886,7 @@
           <div class="brand-meta">
             <div class="brand-title">
               Hands Live Console
-              <span class="ver-pill" id="versionPill">v0.6.0</span>
+              <span class="ver-pill" id="versionPill">v0.7.0</span>
             </div>
             <div class="status-row">
               <span><span class="dot warn" id="sseDot"></span> <span id="sseLabel">Connecting</span></span>
@@ -855,8 +925,9 @@
             <div class="card-title">
               <span class="dot ok" id="frameDot" style="opacity: 0.4"></span>
               <span id="frameApp">Live Viewport</span>
+              <span class="live-badge" id="liveBadge" style="display: none">LIVE</span>
             </div>
-            <span class="card-sub" id="frameMeta">No frame yet</span>
+            <span class="card-sub" id="frameMeta">Connecting live stream…</span>
           </div>
           <div class="viewport-stage" id="viewportStage">
             <div class="viewport-empty" id="viewportEmpty">
@@ -865,27 +936,30 @@
                 <line x1="8" y1="21" x2="16" y2="21" />
                 <line x1="12" y1="17" x2="12" y2="21" />
               </svg>
-              <p>Live screenshots &amp; Set-of-Marks overlays stream here automatically during Computer Use.</p>
+              <p>Real-time preview streams the active target window automatically while Live is ON.</p>
             </div>
             <div class="viewport-img-wrap" id="viewportWrap" style="display: none">
               <img class="viewport-img" id="viewportImg" alt="Live desktop frame" />
               <div class="click-reticle" id="clickReticle" style="display: none"></div>
             </div>
           </div>
+          <div class="live-error-bar" id="liveErrorBar"></div>
           <div class="scrubber-bar" id="scrubberBar">
-            <button id="prevFrameBtn" title="Previous frame">◀</button>
+            <button id="prevFrameBtn" title="Previous snapshot">◀</button>
             <input type="range" id="frameSlider" min="0" max="0" value="0" />
-            <button id="nextFrameBtn" title="Next frame">▶</button>
+            <button id="nextFrameBtn" title="Next snapshot">▶</button>
             <span id="frameCounter">1/1</span>
             <button id="liveFrameBtn" class="btn-accent">Live</button>
           </div>
           <div class="viewport-toolbar">
             <div class="toolbar-group">
-              <button id="snapBtn" class="btn-accent">Snap Active</button>
-              <button id="snapSomBtn" class="btn-accent">Snap SoM #1..N</button>
+              <button id="liveToggleBtn" class="btn-live-on" title="Toggle continuous real-time viewport preview">● Live: ON</button>
+              <button id="snapBtn" class="btn-accent">Snap</button>
+              <button id="snapSomBtn" class="btn-accent">Snap SoM</button>
             </div>
             <div class="toolbar-group">
-              <button id="healthBtn">Check Driver</button>
+              <span class="pin-chip" id="pinChip" style="display: none"></span>
+              <button id="healthBtn">Driver</button>
             </div>
           </div>
         </section>
@@ -1010,7 +1084,9 @@
 
         const el = (id) => document.getElementById(id);
         let currentState = null;
+        let currentLiveStream = null;
         let lastFrameId = null;
+        let frameLoadSeq = 0;
         let selectedFrameIndex = -1; // -1 = follow Live latest frame
         let windowsCache = [];
 
@@ -1125,14 +1201,13 @@
           el("kpiScripts").textContent = String(s.stats.scripts_run);
           el("kpiBlocked").textContent = String(s.stats.blocked_ops);
 
+          if (payload.live_stream) {
+            currentLiveStream = payload.live_stream;
+          }
+          renderLiveStreamControls(currentLiveStream);
+
           // Live Viewport Frame + History Scrubber
-          const history =
-            Array.isArray(s.frame_history) && s.frame_history.length > 0
-              ? s.frame_history
-              : s.latest_frame
-                ? [s.latest_frame]
-                : [];
-          renderViewportFrame(history);
+          renderViewportFrame(s);
 
           // Timeline
           const list = el("eventList");
@@ -1189,39 +1264,108 @@
           }
         }
 
-        function renderViewportFrame(history) {
+        function renderLiveStreamControls(live) {
+          const toggleBtn = el("liveToggleBtn");
+          const badge = el("liveBadge");
+          const pinChip = el("pinChip");
+          const errBar = el("liveErrorBar");
+          if (!live) return;
+
+          const enabled = Boolean(live.enabled);
+          toggleBtn.className = enabled ? "btn-live-on" : "btn-live-off";
+          toggleBtn.textContent = enabled ? "● Live: ON" : "○ Live: PAUSED";
+
+          badge.style.display = "inline-flex";
+          if (live.streaming) {
+            badge.className = "live-badge";
+            const rateSec = (live.interval_ms / 1000).toFixed(live.interval_ms < 1000 ? 1 : 0);
+            badge.textContent = `LIVE · ${rateSec}s`;
+          } else {
+            badge.className = "live-badge paused";
+            badge.textContent = "PAUSED";
+          }
+
+          if (live.pinned && live.target_app) {
+            pinChip.style.display = "inline-flex";
+            pinChip.innerHTML =
+              `Pin: ${escapeHtml(live.target_app)}` +
+              `<button id="unpinLiveBtn" title="Return to auto-following active agent window">×</button>`;
+            const unpinBtn = el("unpinLiveBtn");
+            if (unpinBtn) {
+              unpinBtn.addEventListener("click", () => setLiveConfig({ auto_follow: true }, "Auto-following active window"));
+            }
+          } else {
+            pinChip.style.display = "none";
+            pinChip.innerHTML = "";
+          }
+
+          if (live.last_error) {
+            errBar.textContent = `Live preview paused: ${live.last_error}`;
+            errBar.classList.add("visible");
+          } else {
+            errBar.textContent = "";
+            errBar.classList.remove("visible");
+          }
+        }
+
+        function renderViewportFrame(s) {
           const scrubber = el("scrubberBar");
-          if (!history || history.length === 0) {
-            scrubber.classList.remove("visible");
+          const history = Array.isArray(s?.frame_history) ? s.frame_history : [];
+          const hasLiveLatest = Boolean(s?.latest_frame);
+          const isReplay = selectedFrameIndex >= 0 && selectedFrameIndex < history.length;
+          const isLive = !isReplay;
+          const frame = isReplay
+            ? history[selectedFrameIndex]
+            : s?.latest_frame || history[history.length - 1] || null;
+
+          const showScrubber = history.length > 1 || (history.length === 1 && Boolean(s?.latest_frame?.is_live));
+          scrubber.classList.toggle("visible", showScrubber);
+          if (showScrubber) {
+            const slider = el("frameSlider");
+            slider.max = String(Math.max(0, history.length - 1));
+            const sliderVal = isReplay ? selectedFrameIndex : Math.max(0, history.length - 1);
+            slider.value = String(sliderVal);
+            el("frameCounter").textContent = isReplay
+              ? `${selectedFrameIndex + 1}/${history.length}`
+              : `Live (${history.length} snaps)`;
+            el("liveFrameBtn").textContent = isLive ? "Live" : "Jump Live";
+            el("liveFrameBtn").className = isLive ? "btn-accent" : "";
+          }
+
+          if (!frame) {
+            el("frameDot").className = "dot ok";
+            el("frameDot").style.opacity = "0.4";
+            el("frameApp").textContent =
+              currentLiveStream?.target_app || s?.current_app || "Live Viewport";
+            if (!hasLiveLatest && currentLiveStream?.streaming) {
+              el("frameMeta").textContent = "Capturing first frame…";
+            }
             return;
           }
-          const isLive = selectedFrameIndex < 0 || selectedFrameIndex >= history.length - 1;
-          const activeIdx = isLive ? history.length - 1 : Math.max(0, selectedFrameIndex);
-          const frame = history[activeIdx];
 
-          scrubber.classList.toggle("visible", history.length > 1);
-          const slider = el("frameSlider");
-          slider.max = String(Math.max(0, history.length - 1));
-          slider.value = String(activeIdx);
-          el("frameCounter").textContent = `${activeIdx + 1}/${history.length}`;
-          el("liveFrameBtn").textContent = isLive ? "Live" : "Jump Live";
-          el("liveFrameBtn").className = isLive ? "btn-accent" : "";
-
-          if (!frame) return;
+          const liveStreaming = Boolean(isLive && currentLiveStream?.streaming);
+          el("frameDot").className = liveStreaming ? "dot ok pulse" : "dot ok";
           el("frameDot").style.opacity = isLive ? "1" : "0.5";
           el("frameApp").textContent = (frame.app || "Live Viewport") + (isLive ? "" : " (Replay)");
+          const latencyTag =
+            isLive && frame.is_live && typeof currentLiveStream?.last_capture_ms === "number"
+              ? ` · ${currentLiveStream.last_capture_ms}ms`
+              : "";
           el("frameMeta").textContent =
             `${frame.width}×${frame.height}` +
             (frame.annotated ? ` · SoM ${frame.marks_count}` : "") +
+            latencyTag +
             ` · ${fmtTime(frame.ts)}`;
 
           if (frame.id !== lastFrameId) {
             lastFrameId = frame.id;
+            const seq = ++frameLoadSeq;
             const imgUrl = withToken(
               `/api/frame?id=${encodeURIComponent(frame.id)}&v=${encodeURIComponent(frame.id)}`
             );
             const pre = new Image();
             pre.onload = () => {
+              if (seq !== frameLoadSeq) return;
               el("viewportEmpty").style.display = "none";
               el("viewportWrap").style.display = "inline-block";
               el("viewportImg").src = imgUrl;
@@ -1280,6 +1424,7 @@
                     <div class="win-title">${escapeHtml(w.title || `#${w.window_id}`)}</div>
                   </div>
                   <div class="win-btns">
+                    <button class="btn-live-on" data-watch-app="${escapeHtml(w.app)}" data-watch-wid="${w.window_id}" title="Stream this window in real-time without focusing it">Watch</button>
                     <button data-focus-app="${escapeHtml(w.app)}" data-focus-wid="${w.window_id}">Focus</button>
                     <button class="btn-accent" data-snap-app="${escapeHtml(w.app)}" data-snap-wid="${w.window_id}">Snap SoM</button>
                   </div>
@@ -1361,8 +1506,46 @@
           }
         });
 
-        el("snapBtn").addEventListener("click", () => captureFrame({ annotate: false }));
-        el("snapSomBtn").addEventListener("click", () => captureFrame({ annotate: true }));
+        async function setLiveConfig(body, toastMsg) {
+          try {
+            const data = await apiPost("/api/live", body);
+            if (data.state) {
+              renderState({ state: data.state, live_stream: data.live_stream });
+            } else if (data.live_stream) {
+              currentLiveStream = data.live_stream;
+              renderLiveStreamControls(currentLiveStream);
+            }
+            if (toastMsg) showToast(toastMsg);
+          } catch (err) {
+            showToast("Live toggle failed: " + err.message);
+          }
+        }
+
+        el("liveToggleBtn").addEventListener("click", () => {
+          const nextEnabled = !(currentLiveStream ? currentLiveStream.enabled : true);
+          selectedFrameIndex = -1;
+          setLiveConfig(
+            { enabled: nextEnabled },
+            nextEnabled ? "Real-time live preview resumed" : "Live preview paused"
+          );
+        });
+
+        el("snapBtn").addEventListener("click", () => {
+          selectedFrameIndex = -1;
+          captureFrame({
+            annotate: false,
+            app: currentLiveStream?.target_app || undefined,
+            window_id: currentLiveStream?.target_window_id || undefined,
+          });
+        });
+        el("snapSomBtn").addEventListener("click", () => {
+          selectedFrameIndex = -1;
+          captureFrame({
+            annotate: true,
+            app: currentLiveStream?.target_app || undefined,
+            window_id: currentLiveStream?.target_window_id || undefined,
+          });
+        });
         el("healthBtn").addEventListener("click", () => loadHealth(false));
         el("refreshWinBtn").addEventListener("click", loadWindows);
         el("winFilter").addEventListener("input", renderWindows);
@@ -1383,23 +1566,32 @@
           const hist = currentState?.frame_history || [];
           if (hist.length === 0) return;
           const clamped = Math.max(0, Math.min(hist.length - 1, idx));
-          selectedFrameIndex = clamped >= hist.length - 1 ? -1 : clamped;
-          renderViewportFrame(hist);
+          selectedFrameIndex = clamped;
+          renderViewportFrame(currentState);
         }
         el("frameSlider").addEventListener("input", (e) => scrubTo(Number(e.target.value)));
         el("prevFrameBtn").addEventListener("click", () => {
           const hist = currentState?.frame_history || [];
-          const cur = selectedFrameIndex < 0 ? hist.length - 1 : selectedFrameIndex;
-          scrubTo(cur - 1);
+          if (hist.length === 0) return;
+          if (selectedFrameIndex < 0) {
+            scrubTo(currentState?.latest_frame?.is_live ? hist.length - 1 : hist.length - 2);
+            return;
+          }
+          scrubTo(selectedFrameIndex - 1);
         });
         el("nextFrameBtn").addEventListener("click", () => {
           const hist = currentState?.frame_history || [];
-          const cur = selectedFrameIndex < 0 ? hist.length - 1 : selectedFrameIndex;
-          scrubTo(cur + 1);
+          if (selectedFrameIndex < 0) return;
+          if (selectedFrameIndex >= hist.length - 1) {
+            selectedFrameIndex = -1;
+            renderViewportFrame(currentState);
+            return;
+          }
+          scrubTo(selectedFrameIndex + 1);
         });
         el("liveFrameBtn").addEventListener("click", () => {
           selectedFrameIndex = -1;
-          renderViewportFrame(currentState?.frame_history || []);
+          renderViewportFrame(currentState);
         });
 
         // Live Safety Policy Cockpit bindings
@@ -1434,7 +1626,17 @@
         el("winList").addEventListener("click", async (e) => {
           const btn = e.target.closest("button");
           if (!btn) return;
-          if (btn.dataset.focusApp) {
+          if (btn.dataset.watchApp) {
+            selectedFrameIndex = -1;
+            await setLiveConfig(
+              {
+                enabled: true,
+                app: btn.dataset.watchApp,
+                window_id: Number(btn.dataset.watchWid) || undefined,
+              },
+              `Streaming ${btn.dataset.watchApp} live`
+            );
+          } else if (btn.dataset.focusApp) {
             btn.disabled = true;
             try {
               await apiPost("/api/focus", {
