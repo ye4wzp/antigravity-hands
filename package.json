@@ -1,6 +1,6 @@
 {
   "name": "antigravity-hands",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Cross-platform Computer Use plugin & MCP server for Google Antigravity (CLI, Desktop App, IDE) with accessibility-first control, Codex-style persistent JS sandbox, native OCR, lossless CJK input, HUD glow, and Esc emergency stop.",
   "author": "ye4wzp",
   "homepage": "https://github.com/ye4wzp/antigravity-hands#readme",

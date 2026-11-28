@@ -2,6 +2,13 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.7.1] - 2026-11-29
+- **True Real-Time Sidecar Live Preview (`Hands Live Console`)**: Added an adaptive background viewport streaming engine (`ScreenCaptureKit` on macOS, zero focus stealing, zero MCP latency overhead) that streams live target window frames over SSE (~180ms post-action refresh, ~0.75s active / ~2.2s idle with pixel deduplication and zero-flicker double-buffered swapping) without flooding milestone `frame_history` or timeline stats.
+- **Sidecar Live Controls & Window Pinning (`POST /api/live`)**: Added a `● Live: ON / ○ Live: PAUSED` toggle, pulsing `LIVE` cadence badge, and per-window **`Watch`** button in the Windows tab to pin live preview to any window without bringing it to the foreground.
+- **Eliminated False-Positive `mouse_yield` Emergency Stops on macOS**: Tagged all synthetic driver `CGEvent`s (`0x4147484E`), warped the hardware cursor via `CGWarpMouseCursorPosition` on `click`/`scroll`/`drag`/`moveMouse`, and switched `SafetyGuard` to track real incremental user pointer movement (`>240px` across `>=2` moves within `0.7s`) instead of comparing stale cursor coordinates.
+- **Reliable Browser Web UI Clicking & Lean Chrome AX Trees**: Skipped silent background `AXPress` on web browsers (Chrome/Edge/Safari/Firefox/Arc/Brave/etc.) so React/Vue SPA clicks execute reliably, added viewport-bounds culling in `Accessibility.swift` to drop off-screen DOM nodes, and improved macOS stale-TCC Accessibility troubleshooting hints.
+- **Smart OCR Ranking & Spatial `hands_script` Helpers**: Added `src/engine/matcher.ts` with icon-prefix noise stripping (`stripOcrIconNoise`) and compact-label scoring for translated/browser UIs, plus `item.bounds`/`item.center`, cross-realm `RegExp` matching, `findItem`, `findBelow`, `findNear`, and `isNearBottom` inside `hands_script`.
+
 ## [0.7.0] - 2026-11-27
 - **Hands Live Console Cockpit Upgrade**: Added a 12-frame **Frame History Scrubber** (`GET /api/frame?id=...`) to replay past screenshots & click target reticles, plus live **Read-Only Observe Mode** and **App Scope Lock** (`POST /api/policy`) enforced in real time across `HandsEngine`, `HandsScriptRunner`, and MCP tools.
 - **Zero-Schema-Exploration Fast-Path**: Embedded exact `hands_script` schema and API reference directly in `SKILL.md` to eliminate cold-start MCP schema exploration overhead.
