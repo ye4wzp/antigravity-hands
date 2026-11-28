@@ -16,9 +16,9 @@
 </div>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/hero-showcase.png" alt="Antigravity Hands live showcase: Antigravity.app Sidecar Live Console, macOS Notes CJK + 78 Set-of-Marks capture in 4.47s, and 100% background AXPress Calculator" width="100%" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/hero-showcase.png" alt="Antigravity Hands v0.7.4 live showcase: Antigravity.app Real-Time Live Console Sidecar (70ms GPU stream, 0.0% idle CPU), macOS Notes CJK + 78 Set-of-Marks capture in 4.47s, and 100% background AXPress Calculator" width="100%" />
   <br />
-  <sub>Real macOS captures: Antigravity.app native <b>Hands Live Console</b> Sidecar (left), single-script cold-launch &amp; CJK writing on Notes with 78 Set-of-Marks badges in <b>4.47s</b> (center), and 100% background zero-cursor-steal <code>AXPress</code> on Calculator in <b>2.86s</b> (right).</sub>
+  <sub>Real macOS captures (<code>v0.7.4</code>): Antigravity.app native <b>Hands Live Console</b> Sidecar with <b>70 ms</b> GPU real-time live streaming &amp; <b>0.0%</b> idle CPU (left), single-script cold-launch &amp; lossless CJK writing on Notes with 78 Set-of-Marks badges in <b>4.47s</b> (center), and 100% background zero-cursor-steal <code>AXPress</code> on Calculator in <b>2.86s</b> (right).</sub>
 </p>
 
 ---
@@ -40,30 +40,33 @@ npx -y antigravity-hands doctor
 
 ---
 
-## Real-World Benchmarks (Apple Silicon · macOS 15.8)
+## Real-World Benchmarks (Apple Silicon · macOS 15.8 · `v0.7.4`)
 
-| Real-World Task | Typical Screenshot MCP | Antigravity Hands (`v0.6.2`) |
+| Real-World Task | Typical Screenshot MCP | Antigravity Hands (`v0.7.4`) |
 | :--- | :--- | :--- |
+| **GPU-Scaled Live Preview** (`960px` JPEG, 120 frames) | CLI temp PNGs (`~1–3s`/frame), leaks RAM | **`70 ms` median** (`65–75 ms`, **39× faster**) · **`~102 MB` flat RSS** (**-93% RAM** vs `1.49 GB`) |
+| **Idle Driver Footprint** (MCP + Sidecar standby) | Continuous polling / heavy daemon | **`0.0% CPU` · `21 MB` RSS** via on-demand Esc/mouse monitors (down from `7.8% CPU / 408–955 MB`) |
+| **Chrome Web DOM Batched AX Observe** (89 live nodes) | Drops to `ax=0` or `3–4s` Vision OCR | **`87 ms` median** (`80–121 ms`) via `AXEnhancedUserInterface` DOM wakeup |
+| **Frontmost Focus Safety Guard** (`focus_mismatch`) | Blindly types URLs / `Enter` into chat box | **`0.2 ms` check**; verifies target is frontmost and aborts cleanly if another app is active |
 | **Calculator `128 × 64 = 8192`** (8 presses + verify + SoM) | 8–10 LLM turns, hijacks cursor | **`2.86s`** in **1 script** · **100% background `AXPress`** (`11–31ms`/press, `0 px` cursor move) |
-| **macOS Notes AX Observe** (200 UI nodes) | Slow PNG + Vision LLM round-trip | **`552 ms`** via batched `AXUIElementCopyMultipleAttributeValues` (**5.4× faster** than serial AX) |
-| **Cold-launch `"Notes"` → `"备忘录"` + CJK Note + 78 SoM Marks** | Fails on localized OS names / IME garble | **`4.47s`** in **1 script** · zero shell fallback, lossless CJK paste |
-| **WPS Office 38-slide PPT → Jump to Slide 30 & Read Titles** | 10+ scroll/screenshot turns (~45s+) | **1 `hands_script` call** with native `pagedown` burst (`repeat: 29`) |
+| **macOS Notes AX Observe (200 nodes) + Cold-Launch CJK** | Fails on localized OS names / IME garble | **`552 ms`** batched AX (**5.4× faster** than serial AX) · **`4.47s`** full script + 78 SoM marks |
+| **Cloudflare + Dynadot Multi-Site DNS &amp; SSL Migration** | Fragile SPA clicks &amp; focus race failures | **`80 / 80` actions OK (100%)**, `0` false `emergency_stop`, **`11.33s`** total local driver time |
 
-<sub>*Methodology: Measured on Apple Silicon macOS 15.8.2 · Node v24.12; wall-clock tool execution time inside `hands_script` (excluding LLM think time). The 5.4× speedup compares serial AX IPC (`v0.6.1`, 2,744–3,005 ms) against batched `AXUIElementCopyMultipleAttributeValues` (`v0.6.2+`, 552 ms) on the same 200-node macOS Notes window.*</sub>
+<sub>*Methodology: Measured live on Apple Silicon macOS 15.8.2 · Node v24.12 against `macos-swift v0.7.4` (tool execution time excluding LLM think time). Live preview benchmarks measured 120 sequential GPU-downscaled `ScreenCaptureKit` + `ImageIO` JPEG frames on an active Chrome window (`100.6 → 102.5 MB` plateau across frames 40–120 vs `1,495 MB` / `2,741 ms` in `v0.7.1`). Idle CPU/RAM measured via `ps` after detaching on-demand monitors (`0.0% CPU / 21.1 MB` vs `7.8% CPU / 408–955 MB` in `v0.7.3`).*</sub>
 
 ---
 
 ## Why Antigravity Hands?
 
-| Capability | Typical Screenshot MCP | Antigravity Hands (`v0.6`) |
+| Capability | Typical Screenshot MCP | Antigravity Hands (`v0.7.4`) |
 | :--- | :--- | :--- |
-| **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`) + native `repeat` bursting |
-| **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (batched AX/UIA `@e1` + auto offline CJK/EN OCR `@m1`) + **Set-of-Marks** badges |
-| **Capture Speed** | Slow CLI temp PNGs (1.5MB+) | **In-memory macOS `ScreenCaptureKit`** + compact JPEG + `<0.2ms` blank/black-frame guard |
-| **Focus & Localized Apps** | Hijacks screen; fails on Chinese OS | **Background AX/UIA first**; bilingual app matching (`Notes` ↔ `备忘录`); 4-step smart un-minimize/reopen |
-| **Chinese / CJK / IME** | Garbled keys or broken IME | **Lossless clipboard paste** with automatic binary clipboard backup & restore |
-| **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, **`Esc` stop**, mouse-takeover yield, `<1ms` `SIGUSR1` Stop hook |
-| **Antigravity.app Native** | Manual JSON wiring | Full **Antigravity Plugin + Aux Pane Sidecar (`Hands Live Console`)** with live SSE viewport, timeline & one-click Stop |
+| **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`, spatial `findBelow`/`findNear`) + native `repeat` bursting |
+| **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (batched AX + `AXEnhancedUserInterface` Chrome DOM wakeup + smart OCR noise stripping) + **Set-of-Marks** badges |
+| **Live Preview &amp; Capture** | Slow CLI temp PNGs (1.5MB+) | **70 ms GPU `ScreenCaptureKit` + `ImageIO`** · **3-tier adaptive SSE Live Console (`0.8s / 2s / 5s`)** · `0.0%` idle CPU · `<0.2ms` blank-frame guard |
+| **Focus Safety &amp; Browsers** | Hijacks screen; types into wrong app | **Background AX/UIA first**; browser-smart real clicks/inputs; **`0.2ms` frontmost focus guard (`focus_mismatch`)**; bilingual app matching (`Notes` ↔ `备忘录`) |
+| **Chinese / CJK / IME** | Garbled keys or `Cmd+T` modifier bleed | **Clean `privateState` `CGEventSource`** (zero modifier bleed) + **`changeCount`-guarded lossless clipboard** backup &amp; restore |
+| **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, on-demand **`Esc` &amp; mouse-takeover stop**, `<1ms` `SIGUSR1` Stop hook |
+| **Antigravity.app Native** | Manual JSON wiring | Full **Antigravity Plugin + Aux Pane Sidecar (`Hands Live Console`)** with live streaming, per-window `Watch`, 12-frame scrubber &amp; Safety Cockpit |
 
 ---
 
@@ -72,12 +75,12 @@ npx -y antigravity-hands doctor
 When installed in **Antigravity Desktop App**, `antigravity-hands` registers a native right-hand Aux Pane Sidecar (`sidecar://antigravity-hands/hands_console/ui.html`) with zero external CDN dependencies:
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7 animated walkthrough showing cold-launch, 552ms batched AX observe, 78 Set-of-Marks capture, 100% background AXPress, and Live Console Cockpit" width="92%" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7.4 animated walkthrough showing 70ms GPU live preview Sidecar, 87ms Chrome AX wakeup, 78 Set-of-Marks capture, 100% background AXPress, Window Watch, Safety Cockpit, and before/after benchmarks" width="92%" />
 </p>
 
-- **Live Viewport & 12-Frame History Scrubber**: Stream live screenshots & Set-of-Marks overlays over SSE with pulsing click-target reticles, and scrub back through the last 12 frames anytime
-- **Live Safety Cockpit**: Toggle **Read-Only Observe Mode** (blocks all clicks/typing/hotkeys while allowing observation) and **App Scope Lock** (restrict automation strictly to selected apps) in real time
-- **Real-Time Action Timeline & Window Switcher**: Track Background AX (`BG AX`) vs Foreground (`UI`) vs `SCRIPT` latency, and Focus or Snap SoM any `[VISIBLE]` / `[MINIMIZED]` window
+- **True Real-Time Live Preview (`● Live: ON / PAUSED`)**: Streams target windows silently in the background via GPU-scaled `ScreenCaptureKit` (~70ms/frame, `180ms` post-action burst, 3-tier adaptive `0.8s / 2.2s / 5s` cadence, pixel deduplication, zero flicker) without adding latency to MCP calls
+- **12-Frame Milestone History Scrubber**: Live preview ticks refresh the viewport smoothly without flooding the 12-frame snapshot scrubber or timeline KPIs
+- **Live Safety Cockpit &amp; Per-Window `Watch`**: Toggle **Read-Only Observe Mode** (enforced across all tools &amp; batch steps), lock **App Scope**, or click **`Watch`** on any window in the Windows tab to stream it live without bringing it to the foreground
 - **One-Click Emergency Stop / Resume**: Signals active drivers (`SIGUSR1`) and halts running `hands_script` loops in `<1ms`
 
 You can also launch the Live Console standalone in any browser:
@@ -90,13 +93,13 @@ npx -y antigravity-hands sidecar --port 48120
 
 ## Codex-Style `hands_script` Example
 
-Drive complex multi-step workflows in **one `hands_script` call** — every op remains guarded by password-field refusal, destructive-action gating, HUD glow, and `Esc` emergency stop:
+Drive complex multi-step workflows in **one `hands_script` call** — every op remains guarded by frontmost focus verification, password-field refusal, destructive-action gating, HUD glow, and `Esc` emergency stop:
 
 ```js
-await hands.focus("Notes");                                   // bilingual cold-launch → 备忘录
-const obs = await hands.observe("备忘录");                     // 200 AX nodes in ~550ms
+await hands.focus("Notes");                                   // bilingual cold-launch → 备忘录 + frontmost verify
+const obs = await hands.observe("备忘录");                     // batched AX IPC (5.4× faster)
 await hands.key(["cmd", "n"]);
-await hands.type("Daily Launch Checklist\n1. Verify Live Console\n2. Ship v0.6.2");
+await hands.type("Daily Launch Checklist\n1. Verify Live Console\n2. Ship v0.7.4");
 return await hands.screenshot({ app: "备忘录", annotate: true });
 ```
 
@@ -147,10 +150,11 @@ Press **`Esc`** (or move your mouse sharply away, or click **Stop · Esc** in Li
 
 ## Built-In Safety Guardrails
 
+- **Frontmost Focus Guard (`focus_mismatch`)**: Automatically focuses and verifies the target app is frontmost (`0.2ms` fast-path) before coordinate clicks, typing, hotkeys, scrolls, or drags — preventing accidental input into Antigravity's chat box.
 - **Password & Secure Fields**: Always refuses reading/typing into `AXSecureTextField` / `PasswordBox` and redacts values in snapshots.
 - **Credential Manager Blocklist**: Blocks `1Password`, `Keychain Access`, `Bitwarden`, `KeePassXC` by default.
 - **Destructive Action Gate**: Blocks Send / Delete / Empty Trash / Pay / Submit actions (English & Chinese) unless explicitly confirmed (`allow_destructive: true`).
-- **Instant Human Takeover**: Global `Esc` listener, mouse-takeover yield, Live Console one-click Stop, and `<1ms` `SIGUSR1` Stop hook cleanup.
+- **Instant Human Takeover**: On-demand `Esc` listener & mouse-takeover yield (`0.0%` idle CPU), Live Console one-click Stop, and `<1ms` `SIGUSR1` Stop hook cleanup.
 
 ---
 
@@ -162,7 +166,7 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # Builds TypeScript core + signed macOS Swift driver
-npm test                   # Runs 20 unit, sandbox, sidecar & MCP protocol tests
+npm test                   # Runs 27 unit, sandbox, sidecar & MCP protocol tests
 node dist/cli.js install
 node dist/cli.js doctor
 ```

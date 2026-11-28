@@ -15,9 +15,9 @@
 </div>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/hero-showcase.png" alt="Antigravity Hands 实机三联展示：Antigravity.app Live Console 控制台、macOS 备忘录 4.47 秒单脚本中文写入与 78 编号标注、计算器 100% 后台无抢焦 AXPress" width="100%" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/hero-showcase.png" alt="Antigravity Hands v0.7.4 实机三联展示：70ms GPU 实时预览 Live Console（0.0% 空闲 CPU）、macOS 备忘录 4.47 秒中文无损写入与 78 编号标注、计算器 100% 后台无抢焦 AXPress" width="100%" />
   <br />
-  <sub>macOS 实机效果：左侧为 Antigravity.app 原生 <b>Hands Live Console</b> 侧边控制台；中间为单条 <code>hands_script</code> 冷启动备忘录 + 中文无损写入 + 78 个 Set-of-Marks 标注（全程 <b>4.47 秒</b>）；右侧为计算器 <code>128 × 64 = 8192</code> 全程 <b>100% 后台 AXPress</b>（鼠标 0 像素移动，总耗时 <b>2.86 秒</b>）。</sub>
+  <sub>macOS 实机效果（<code>v0.7.4</code>）：左侧为 Antigravity.app 原生 <b>Hands Live Console</b> 实时预览侧边栏（<b>70 ms</b> GPU 抓帧 · <b>0.0%</b> 空闲 CPU）；中间为单条 <code>hands_script</code> 冷启动备忘录 + 中文无损写入 + 78 个 Set-of-Marks 标注（全程 <b>4.47 秒</b>）；右侧为计算器 <code>128 × 64 = 8192</code> 全程 <b>100% 后台 AXPress</b>（鼠标 0 像素移动，总耗时 <b>2.86 秒</b>）。</sub>
 </p>
 
 ---
@@ -37,46 +37,48 @@ npx -y antigravity-hands doctor
 
 ---
 
-## 实机性能基准（Apple Silicon · macOS 15.8）
+## 实机性能基准（Apple Silicon · macOS 15.8 · `v0.7.4`）
 
-| 实机任务 | 传统截图类 MCP | Antigravity Hands（`v0.6.2`） |
+| 实机任务 | 传统截图类 MCP | Antigravity Hands（`v0.7.4`） |
 | :--- | :--- | :--- |
+| **GPU 实时预览流**（`960px` JPEG · 连续 120 帧） | 命令行落盘 PNG（1–3 秒/帧），内存泄漏 | **`70 ms` 中位数**（65–75ms，**提速 39×**）· **`~102 MB` 稳态内存**（较 `1.49 GB` **降 93%**） |
+| **驱动空载占用**（MCP + Sidecar 待机） | 常驻高耗电轮询 | **`0.0% CPU` · `21 MB` 内存**（按需挂载 Esc/鼠标监听，较 `7.8% CPU / 408–955 MB` 归零） |
+| **Chrome 网页 DOM 批量 AX 观测**（89 节点） | 偶发 `ax=0` 掉回 3–4 秒慢速 OCR | **`87 ms` 中位数**（80–121ms，`AXEnhancedUserInterface` 主动唤醒 DOM 树） |
+| **前台防误敲守卫**（`focus_mismatch`） | 没切前台直接把网址/回车敲进聊天框 | **`0.2 ms` 极速核验**；未切到目标窗口立即中止，杜绝误敲 Antigravity 输入框 |
 | **系统计算器 `128 × 64 = 8192`**（8 键 + 验算 + SoM） | 8–10 轮对话，全程抢占鼠标 | **`2.86 秒`** 单脚本一次完成 · **100% 后台 `AXPress`**（11–31ms/键，鼠标纹丝不动） |
-| **macOS 备忘录无障碍观测**（200 节点大窗口） | 截 PNG + 视觉模型来回解析 | **`552 ms`**（批量 `AXUIElementCopyMultipleAttributeValues` IPC，**提速 5.4 倍**） |
-| **英文名 `"Notes"` 冷启动「备忘录」+ 写中文 + 78 编号标注** | 中文系统找不到应用 / 输入法乱码 | **`4.47 秒`** 单脚本零报错直达，中英文应用名互通、中文无损粘贴 |
-| **WPS 38 页 PPT 翻到第 30 页并读取标题** | 10+ 轮滚屏截屏猜测（45 秒+） | **1 次 `hands_script` 几秒直达**（原生 `pagedown` 高速连发） |
+| **macOS 备忘录 200 节点观测 + 冷启动中文写入** | 中文系统找不到应用 / 输入法乱码 | **`552 ms`** 批量 AX（**提速 5.4×**）· **`4.47 秒`** 全程单脚本 + 78 编号标注 |
+| **Cloudflare + Dynadot 跨站 DNS/SSL 实战** | React 按钮空点 / 误触急停 | **`80 / 80` 全部成功（100%）**，`0` 次误触发急停，驱动总执行仅 **`11.33 秒`** |
 
-<sub>*实测口径：Apple Silicon macOS 15.8.2 · Node v24.12，记录 `hands_script` 工具内壁钟执行时间（不含模型思考耗时）；5.4× 提速为同一 200 节点 macOS「备忘录」窗口下 `v0.6.1` 串行 AX IPC（2,744–3,005 ms）与 `v0.6.2+` 批量 `AXUIElementCopyMultipleAttributeValues`（552 ms）实机对照。*</sub>
+<sub>*实测口径：Apple Silicon macOS 15.8.2 · Node v24.12 实机测得 `macos-swift v0.7.4` 驱动耗时（不含大模型思考时间）。120 帧实时预览在 Chrome 活跃窗口连续测得 `100.6 → 102.5 MB` 走平（`v0.7.1` 为 `1,495 MB` / `2,741 ms`）；空载 CPU/内存为按需卸载监听后 `ps` 实测（`0.0% CPU / 21.1 MB` vs `v0.7.3` 的 `7.8% CPU / 408–955 MB`）。*</sub>
 
 ---
 
-## 核心特性（`v0.7`）
+## 核心特性（`v0.7.4`）
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7 动态演示：冷启动备忘录、552ms 批量无障碍观测、78 编号标注、计算器 100% 后台 AXPress 与 Live Console 驾驶舱" width="92%" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7.4 动态演示：70ms GPU 实时预览 Sidecar、87ms Chrome AX 唤醒、78 编号标注、计算器 100% 后台 AXPress、窗口 Watch 与实测基准对比" width="92%" />
 </p>
 
-- **Antigravity.app 原生 Sidecar 驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开离线零依赖控制台——实时 SSE 推送桌面画面与 Set-of-Marks 叠图、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）**、后台无抢焦占比时间线、窗口一键唤起/截图标注，以及**一键可视化急停（立即发 `SIGUSR1` 隐藏 HUD 并中止正在执行的脚本循环）**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
-- **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、FIFO 串行队列防竞态与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
-- **三层混合感知 + 5.4× 批量无障碍提速（专治微信 / WPS / 飞书 / Electron）**：
-  1. 优先通过批量 Mach IPC 读取系统无障碍树（`@e1..@eN`，后台可读、不截屏）；
-  2. 节点稀疏时自动触发**原生离线中英文 OCR**（Apple Vision / Windows WinRT / Linux Tesseract），去重合并为可点击的 `@m1..@mN`；
-  3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，看号点击零坐标换算。
-- **macOS `ScreenCaptureKit` 内存零落盘取帧 + 中英文应用名互通**：直接内存取帧（保留 `screencapture -l` 兜底）、0.2ms 黑屏帧拦截、支持 `"Notes"` ↔ `"备忘录"` / `"Calculator"` ↔ `"计算器"` / `"WeChat"` ↔ `"微信"` 等中英文双向冷启动与四步智能唤起。
-- **中文无损输入 & Codex 级安全护栏**：
-  - 中文/Emoji 走「备份原剪贴板 → 写入 → 粘贴 → 还原」，彻底告别输入法串键；
-  - 被控窗口自动亮起**截屏完全不可见的蓝色呼吸光晕 + 点击涟漪**；
-  - 默认拦截密码框、密码管理器（1Password / 钥匙串 / Bitwarden）与中英文高危按钮（发送/删除/支付等），按 **`Esc`** 或移动鼠标随时急停。
+- **Antigravity.app 原生实时预览驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开零依赖控制台——后台 GPU 静默抓帧（~70ms/帧，动作后 180ms 立即补刷，三级自适应 `0.8s / 2.2s / 5s` 节流，像素去重双缓冲无闪烁）、**`● Live: ON / PAUSED`** 开关、Windows 列表一键 **`Watch`** 后台盯着任意窗口、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）** 与 **一键可视化急停**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
+- **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、跨 realm 正则匹配与空间检索（`findBelow`/`findNear`/`isNearBottom`）、FIFO 串行队列与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
+- **三层混合感知 + 浏览器 DOM 唤醒（专治 Chrome / 微信 / WPS / 飞书 / Electron）**：
+  1. 优先通过批量 Mach IPC + `AXEnhancedUserInterface` 读取无障碍树（`@e1..@eN`，后台可读、不截屏）；
+  2. 节点稀疏时自动触发**原生离线中英文 OCR** + 图标噪点清洗与按钮短词加权，合并为可点击的 `@m1..@mN`；
+  3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，看号点击零坐标换算；浏览器操作自动绕过静默 `AXPress`/`AXSetValue`，保证 React/Vue 网页稳触发。
+- **前台防误敲守卫 & 零串味无损输入**：
+  - 所有坐标点击、打字、快捷键、滚轮、拖拽自动核验前台窗口（`0.2ms` 快速通路），未切到目标窗口直接报 `focus_mismatch` 中止，**杜绝把网址/回车误敲进 Antigravity 输入框**；
+  - 独立 `privateState` 合成键盘事件源彻底清零修饰键残留（根治 `Cmd+A` 后打 `t` 变 `Cmd+T`），无损剪贴板带 `changeCount` 防护与 200ms 渲染消费窗口，彻底告别中文输入法乱码与连续填表串味；
+  - 按需挂载的 `Esc` / 鼠标接管监听实现 **`0.0%` 空闲 CPU**，被控窗口亮起**截屏不可见的蓝色呼吸光晕 + 点击涟漪**，默认拦截密码框、密码管理器与高危按钮。
 
 ---
 
 ## `hands_script` 代码示例
 
 ```js
-await hands.focus("Notes");                                       // 英文名直接冷启动中文「备忘录」
-const obs = await hands.observe("备忘录");                         // 200 节点批量 AX 观测 ~552ms
+await hands.focus("Notes");                                       // 英文名直接冷启动中文「备忘录」并核验前台
+const obs = await hands.observe("备忘录");                         // 批量 AX 观测（提速 5.4×）
 await hands.key(["cmd", "n"]);
-await hands.type("v0.6.2 提速验收\n1. 中英文应用名零报错唤起\n2. 批量无障碍观测实测提速");
+await hands.type("v0.7.4 实时预览验收\n1. 70ms GPU 实时推流\n2. 0.0% 空闲 CPU 与防误敲校验");
 return await hands.screenshot({ app: "备忘录", annotate: true });  // 实时同步 78 编号叠图到 Live Console
 ```
 
@@ -112,7 +114,7 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # 编译 TypeScript 核心 + 签名 macOS Swift 原生驱动
-npm test                   # 运行 20 项单元测试、沙盒、Sidecar 与 MCP 协议测试
+npm test                   # 运行 27 项单元测试、沙盒、Sidecar 与 MCP 协议测试
 node dist/cli.js install
 node dist/cli.js doctor
 ```
