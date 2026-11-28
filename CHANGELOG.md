@@ -2,6 +2,12 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.7.3] - 2026-11-29
+- **Fixed macOS Synthetic Keyboard Modifier Bleed (`Input.swift`)**: Switched synthetic keyboard `CGEvent`s to a clean private `CGEventSource(stateID: .privateState)`, explicitly cleared `flags = []` on Unicode keystrokes, and actively released synthetic modifier state after hotkeys (`Cmd+A`/`Cmd+V`/etc.) — preventing `Cmd+A` followed by `'t'` from accidentally triggering `Cmd+T` (New Tab) in Chrome.
+- **Fixed Consecutive Lossless Clipboard Paste Race (`Input.swift`)**: Increased `pboard` IPC commit wait to `50ms`, extended post-`Cmd+V` renderer consumption window to `200ms` for Chromium/Electron apps, and verified `NSPasteboard.changeCount` before restoring the user's previous clipboard so back-to-back form field pastes never collide.
+- **Reliable Browser Form Inputs (`src/engine/batch.ts`)**: Skipped silent background `AXSetValue` on web browsers (matching `AXPress`) so React/Vue controlled inputs reliably fire `input`/`change` listeners.
+- **End-to-End Automated npm OIDC Publishing**: Upgraded `.github/workflows/publish-npm.yml` to trigger automatically via `workflow_run` when `Release` finishes green, publishing with cryptographic Sigstore Provenance attestation.
+
 ## [0.7.2] - 2026-11-29
 - **Fixed macOS Driver Memory Leak During Long Live Preview Sessions (-93% RAM)**: Wrapped every request in `main.swift`'s background stdin loop inside `autoreleasepool` and replaced AppKit `NSBitmapImageRep` encoding with direct CoreGraphics `ImageIO` (`CGImageDestinationCreateWithData`), eliminating unbounded autorelease memory growth (120-frame live benchmark plateaued flat at ~102 MB vs 1.49 GB before).
 - **39× Faster ScreenCaptureKit Window Capture (2,741ms → 70ms median)**: Passed `maxWidth` directly into `SCStreamConfiguration` for GPU-side downscaling (with `queueDepth = 1`, `onScreenWindowsOnly: true` fast path, and `1.8s` timeout guard), preventing IOSurface pool exhaustion and 2.5s ScreenCaptureKit timeouts during continuous live streaming.

@@ -128,8 +128,13 @@ enum InputEngine {
         for scalar in text.utf16 {
             try SafetyGuard.shared.checkNotStopped()
             var unit = scalar
-            if let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+            let src = cleanEventSource()
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                down.flags = []
+                up.flags = []
+                down.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
+                up.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
                 down.keyboardSetUnicodeString(stringLength: 1, unicodeString: &unit)
                 up.keyboardSetUnicodeString(stringLength: 1, unicodeString: &unit)
                 down.post(tap: .cghidEventTap)
@@ -157,6 +162,11 @@ enum InputEngine {
             postKey(code, flags: flags, keyDown: true)
             Thread.sleep(forTimeInterval: 0.015)
             postKey(code, flags: flags, keyDown: false)
+            if !flags.isEmpty {
+                // Explicitly clear synthetic modifier state so the very next keystroke
+                // never inherits a lingering Cmd/Ctrl/Option flag (e.g. Cmd+A -> 't' turning into Cmd+T).
+                clearSyntheticModifiers(for: flags)
+            }
             if i + 1 < count {
                 Thread.sleep(forTimeInterval: delaySec)
             }
@@ -191,9 +201,11 @@ enum InputEngine {
 
     static func releaseAllModifiers() {
         let modifierKeyCodes: [CGKeyCode] = [55, 54, 56, 60, 58, 61, 59, 62] // L/R Cmd, Shift, Opt, Ctrl
+        let src = cleanEventSource()
         for code in modifierKeyCodes {
-            if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
+            if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
                 ev.flags = []
+                ev.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
                 ev.post(tap: .cghidEventTap)
             }
         }
@@ -201,6 +213,7 @@ enum InputEngine {
 
     private static func pasteViaLosslessClipboard(_ text: String) throws {
         var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
+        var expectedChangeCount = 0
 
         DispatchQueue.main.sync {
             let pb = NSPasteboard.general
@@ -219,14 +232,18 @@ enum InputEngine {
             }
             pb.clearContents()
             pb.setString(text, forType: .string)
+            expectedChangeCount = pb.changeCount
         }
 
-        Thread.sleep(forTimeInterval: 0.03)
+        // Allow macOS pboard daemon IPC to commit before Cmd+V, then give Chromium/Electron
+        // renderer processes enough time (200ms) to consume the paste before restoring the old clipboard.
+        Thread.sleep(forTimeInterval: 0.05)
         _ = try hotkey(keys: ["cmd", "v"])
-        Thread.sleep(forTimeInterval: 0.10)
+        Thread.sleep(forTimeInterval: 0.20)
 
         DispatchQueue.main.sync {
             let pb = NSPasteboard.general
+            guard pb.changeCount == expectedChangeCount else { return }
             pb.clearContents()
             if !savedItems.isEmpty {
                 let restored = savedItems.map { dict -> NSPasteboardItem in
@@ -239,6 +256,27 @@ enum InputEngine {
                 pb.writeObjects(restored)
             }
         }
+    }
+
+    private static func cleanEventSource() -> CGEventSource? {
+        CGEventSource(stateID: .privateState)
+    }
+
+    private static func clearSyntheticModifiers(for flags: CGEventFlags) {
+        var codes: [CGKeyCode] = []
+        if flags.contains(.maskCommand) { codes.append(55) }
+        if flags.contains(.maskShift) { codes.append(56) }
+        if flags.contains(.maskAlternate) { codes.append(58) }
+        if flags.contains(.maskControl) { codes.append(59) }
+        let src = cleanEventSource()
+        for code in codes {
+            if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) {
+                ev.flags = []
+                ev.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
+                ev.post(tap: .cghidEventTap)
+            }
+        }
+        Thread.sleep(forTimeInterval: 0.01)
     }
 
     private static func moveHardwareCursor(to point: CGPoint, button: CGMouseButton) {
@@ -259,8 +297,10 @@ enum InputEngine {
     }
 
     private static func postKey(_ code: CGKeyCode, flags: CGEventFlags, keyDown: Bool) {
-        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: keyDown) {
+        let src = cleanEventSource()
+        if let ev = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: keyDown) {
             ev.flags = flags
+            ev.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
             ev.post(tap: .cghidEventTap)
         }
     }

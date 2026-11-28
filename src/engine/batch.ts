@@ -639,6 +639,7 @@ export class HandsEngine {
 
       const supportsSetValue =
         preferBg &&
+        !isWebBrowserApp(resolvedSnap.app) &&
         resolvedNode.path.length > 0 &&
         resolvedNode.actions.some(
           (a) => a === "AXSetValue" || a === "set_value"

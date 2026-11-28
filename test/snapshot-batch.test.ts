@@ -374,4 +374,25 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
     );
     assert.ok(driver.calls.some((c) => c.method === "click"));
   });
+
+  it("skips silent background AXSetValue on web browsers so React/Vue controlled inputs update reliably", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const snap = await engine.takeSnapshot({ app: "Google Chrome" });
+    const typeRes = await engine.typeText({
+      ref: "@e2",
+      snapshot_id: snap.snapshot_id,
+      text: "antigravity-hands",
+      prefer_background: true,
+    });
+
+    assert.equal(typeRes.method, "auto");
+    assert.equal(
+      driver.calls.some((c) => c.method === "ax_action"),
+      false,
+      "should not use silent background AXSetValue on Google Chrome"
+    );
+    assert.ok(driver.calls.some((c) => c.method === "type_text"));
+  });
 });
