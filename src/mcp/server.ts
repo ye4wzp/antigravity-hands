@@ -22,7 +22,7 @@ import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.7.3";
+export const SERVER_VERSION = "0.7.4";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {
@@ -172,10 +172,12 @@ const TOOL_DEFINITIONS: ToolDef[] = [
   {
     name: "hands_key",
     description:
-      "Press a single key (key='pagedown', optional repeat=29, delay_ms=35) OR a keyboard shortcut chord (keys=['cmd', 's']). Native driver executes repeats at high speed with Esc check per press.",
+      "Press a single key (key='pagedown', optional repeat=29, delay_ms=35) OR a keyboard shortcut chord (keys=['cmd', 's']). Optional app/window_id verifies target focus before pressing keys.",
     inputSchema: {
       type: "object",
       properties: {
+        app: { type: "string", description: "Optional target app to verify/focus before sending keys." },
+        window_id: { type: "number" },
         key: { type: "string", description: "Key name: enter, tab, pagedown, pageup, escape, backspace, up, down, left, right, space..." },
         modifiers: { type: "array", items: { type: "string" }, description: "Modifiers: cmd, ctrl, alt, option, shift." },
         keys: { type: "array", items: { type: "string" }, description: "Shortcut chord, e.g. ['cmd', 'k']." },
@@ -186,11 +188,13 @@ const TOOL_DEFINITIONS: ToolDef[] = [
   },
   {
     name: "hands_scroll",
-    description: "Scroll vertically/horizontally at logical coordinates (x, y) with optional native repeat.",
+    description: "Scroll vertically/horizontally at logical coordinates (x, y) with optional native repeat and target app focus check.",
     inputSchema: {
       type: "object",
       required: ["x", "y"],
       properties: {
+        app: { type: "string" },
+        window_id: { type: "number" },
         x: { type: "number" },
         y: { type: "number" },
         delta_x: { type: "number" },
@@ -207,6 +211,8 @@ const TOOL_DEFINITIONS: ToolDef[] = [
       type: "object",
       required: ["x1", "y1", "x2", "y2"],
       properties: {
+        app: { type: "string" },
+        window_id: { type: "number" },
         x1: { type: "number" },
         y1: { type: "number" },
         x2: { type: "number" },
@@ -528,6 +534,8 @@ export class HandsMcpServer {
         case "hands_press_key":
         case "hands_hotkey": {
           const res = await this.engine.pressKeyOrChord({
+            app: args.app as string | undefined,
+            window_id: args.window_id as number | undefined,
             key: args.key as string | undefined,
             keys: args.keys as string[] | undefined,
             modifiers: args.modifiers as string[] | undefined,
@@ -538,26 +546,28 @@ export class HandsMcpServer {
         }
 
         case "hands_scroll": {
-          this.engine.assertCanMutate("scroll");
-          const res = await this.driver.call("scroll", {
-            x: args.x,
-            y: args.y,
-            delta_x: args.delta_x ?? 0,
-            delta_y: args.delta_y ?? -120,
-            repeat: args.repeat ?? 1,
-            delay_ms: args.delay_ms ?? 35,
+          const res = await this.engine.scrollTarget({
+            app: args.app as string | undefined,
+            window_id: args.window_id as number | undefined,
+            x: Number(args.x),
+            y: Number(args.y),
+            delta_x: args.delta_x as number | undefined,
+            delta_y: args.delta_y as number | undefined,
+            repeat: args.repeat as number | undefined,
+            delay_ms: args.delay_ms as number | undefined,
           });
           return this.textResult(JSON.stringify(res));
         }
 
         case "hands_drag": {
-          this.engine.assertCanMutate("drag");
-          const res = await this.driver.call("drag", {
-            x1: args.x1,
-            y1: args.y1,
-            x2: args.x2,
-            y2: args.y2,
-            duration_ms: args.duration_ms ?? 250,
+          const res = await this.engine.dragTarget({
+            app: args.app as string | undefined,
+            window_id: args.window_id as number | undefined,
+            x1: Number(args.x1),
+            y1: Number(args.y1),
+            x2: Number(args.x2),
+            y2: Number(args.y2),
+            duration_ms: args.duration_ms as number | undefined,
           });
           return this.textResult(JSON.stringify(res));
         }

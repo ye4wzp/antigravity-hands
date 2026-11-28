@@ -171,6 +171,92 @@ export class HandsEngine {
     }
   }
 
+  private appMatchesFocus(
+    expectedApp?: string,
+    expectedPid?: number,
+    state?: FocusState | null
+  ): boolean {
+    if (!state) return false;
+    if (expectedPid && typeof state.pid === "number" && state.pid === expectedPid) {
+      return true;
+    }
+    if (expectedApp && state.app) {
+      const exp = expectedApp.trim().toLowerCase();
+      const cur = state.app.trim().toLowerCase();
+      if (exp && cur && (cur === exp || cur.includes(exp) || exp.includes(cur))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Ensures the target desktop app/window is genuinely frontmost before posting
+   * foreground clicks, typing, hotkeys, scrolls, or drags.
+   * Aborts with `focus_mismatch` if activation fails so input is NEVER typed
+   * accidentally into Antigravity's own chat input or another foreground window.
+   */
+  public async ensureTargetFocused(target: {
+    app?: string;
+    pid?: number;
+    window_id?: number;
+  }): Promise<void> {
+    if (!target.app && !target.pid && !target.window_id) return;
+
+    const before = await this.driver
+      .call<FocusState>("capture_focus_state")
+      .catch(() => null);
+    const beforeValid = Boolean(before && (before.app || typeof before.pid === "number"));
+    if (beforeValid && this.appMatchesFocus(target.app, target.pid, before)) {
+      return;
+    }
+
+    let focusRes: FocusAppResult | null = null;
+    try {
+      focusRes = await this.driver.call<FocusAppResult>("focus_app", {
+        pid: target.pid || undefined,
+        app: target.pid ? undefined : target.app,
+        window_id: target.window_id,
+        launch: false,
+      });
+    } catch (err) {
+      if (err instanceof HandsError && err.code === "emergency_stop") {
+        throw err;
+      }
+      throw new HandsError({
+        code: "focus_mismatch",
+        message: `Refused input: could not bring "${target.app ?? `window #${target.window_id}`}" to the foreground (${err instanceof Error ? err.message : String(err)}).`,
+        retryable: true,
+      });
+    }
+
+    await sleep(80);
+
+    if (focusRes && focusRes.is_frontmost === false) {
+      throw new HandsError({
+        code: "focus_mismatch",
+        message: `Refused input: target "${target.app ?? focusRes.app ?? "window"}" did not become frontmost. Aborted to prevent sending input to the wrong app.`,
+        retryable: true,
+      });
+    }
+
+    const after = await this.driver
+      .call<FocusState>("capture_focus_state")
+      .catch(() => null);
+    const afterValid = Boolean(after && (after.app || typeof after.pid === "number"));
+    if (afterValid) {
+      const expectedApp = focusRes?.app ?? target.app;
+      const expectedPid = focusRes?.pid ?? target.pid;
+      if (!this.appMatchesFocus(expectedApp, expectedPid, after)) {
+        throw new HandsError({
+          code: "focus_mismatch",
+          message: `Refused input: expected "${expectedApp ?? `pid:${expectedPid}`}" to be frontmost, but "${after!.app ?? `pid:${after!.pid}`}" is active. Aborted to avoid typing or clicking into the wrong app.`,
+          retryable: true,
+        });
+      }
+    }
+  }
+
   public async takeSnapshot(params: {
     app?: string;
     window_id?: number;
@@ -422,14 +508,10 @@ export class HandsEngine {
       this.safety.assertTextTargetAllowed(hit.text, {
         allowDestructive: params.allow_destructive,
       });
-      if (params.app || params.window_id) {
-        await this.driver.call("focus_app", {
-          app: params.app,
-          window_id: params.window_id,
-          launch: false,
-        });
-        await sleep(80);
-      }
+      await this.ensureTargetFocused({
+        app: params.app,
+        window_id: params.window_id,
+      });
       await this.driver.call("click", {
         x: hit.center.x,
         y: hit.center.y,
@@ -525,17 +607,11 @@ export class HandsEngine {
       }
 
       const pt = centerOf(resolvedNode.bounds);
-      if (resolvedSnap.pid || resolvedSnap.window_id || resolvedSnap.app) {
-        await this.driver
-          .call("focus_app", {
-            pid: resolvedSnap.pid || undefined,
-            app: resolvedSnap.pid ? undefined : resolvedSnap.app,
-            window_id: resolvedSnap.window_id,
-            launch: false,
-          })
-          .catch(() => undefined);
-        await sleep(80);
-      }
+      await this.ensureTargetFocused({
+        pid: resolvedSnap.pid || undefined,
+        app: resolvedSnap.app,
+        window_id: resolvedSnap.window_id,
+      });
       await this.driver.call("click", {
         x: pt.x,
         y: pt.y,
@@ -571,7 +647,11 @@ export class HandsEngine {
       });
     }
 
-    this.safety.assertAppAllowed(params.app);
+    this.assertAppAllowedWithRuntime(params.app);
+    await this.ensureTargetFocused({
+      app: params.app,
+      window_id: params.window_id,
+    });
     await this.driver.call("click", {
       x: params.x,
       y: params.y,
@@ -677,21 +757,19 @@ export class HandsEngine {
       }
 
       const pt = centerOf(resolvedNode.bounds);
-      if (resolvedSnap.pid || resolvedSnap.window_id || resolvedSnap.app) {
-        await this.driver
-          .call("focus_app", {
-            pid: resolvedSnap.pid || undefined,
-            app: resolvedSnap.pid ? undefined : resolvedSnap.app,
-            window_id: resolvedSnap.window_id,
-            launch: false,
-          })
-          .catch(() => undefined);
-        await sleep(80);
-      }
+      await this.ensureTargetFocused({
+        pid: resolvedSnap.pid || undefined,
+        app: resolvedSnap.app,
+        window_id: resolvedSnap.window_id,
+      });
       await this.driver.call("click", { x: pt.x, y: pt.y, button: "left", click_count: 1 });
       await sleep(60);
     } else {
-      this.safety.assertAppAllowed(params.app);
+      this.assertAppAllowedWithRuntime(params.app);
+      await this.ensureTargetFocused({
+        app: params.app,
+        window_id: params.window_id,
+      });
     }
 
     await this.driver.call("type_text", {
@@ -717,6 +795,8 @@ export class HandsEngine {
   }
 
   public async pressKeyOrChord(params: {
+    app?: string;
+    window_id?: number;
     key?: string;
     keys?: string[];
     modifiers?: string[];
@@ -724,6 +804,8 @@ export class HandsEngine {
     delay_ms?: number;
   }): Promise<unknown> {
     this.assertCanMutate("key");
+    if (params.app) this.assertAppAllowedWithRuntime(params.app);
+    await this.ensureTargetFocused({ app: params.app, window_id: params.window_id });
     const start = Date.now();
     const repeat = params.repeat ?? 1;
     const delay_ms = params.delay_ms ?? 35;
@@ -740,6 +822,8 @@ export class HandsEngine {
       this.telemetry.recordEvent({
         tool: "hands_key",
         mode: "foreground",
+        app: params.app,
+        window_id: params.window_id,
         summary: `${params.keys.join("+")}${repeat > 1 ? ` ×${repeat}` : ""}`,
         duration_ms: Date.now() - start,
         ok: true,
@@ -761,7 +845,77 @@ export class HandsEngine {
     this.telemetry.recordEvent({
       tool: "hands_key",
       mode: "foreground",
+      app: params.app,
+      window_id: params.window_id,
       summary: `${params.key}${repeat > 1 ? ` ×${repeat}` : ""}`,
+      duration_ms: Date.now() - start,
+      ok: true,
+    });
+    return res;
+  }
+
+  public async scrollTarget(params: {
+    app?: string;
+    window_id?: number;
+    x: number;
+    y: number;
+    delta_x?: number;
+    delta_y?: number;
+    repeat?: number;
+    delay_ms?: number;
+  }): Promise<unknown> {
+    this.assertCanMutate("scroll");
+    if (params.app) this.assertAppAllowedWithRuntime(params.app);
+    await this.ensureTargetFocused({ app: params.app, window_id: params.window_id });
+    const start = Date.now();
+    const repeat = params.repeat ?? 1;
+    const delta_y = params.delta_y ?? -120;
+    const res = await this.driver.call("scroll", {
+      x: params.x,
+      y: params.y,
+      delta_x: params.delta_x ?? 0,
+      delta_y,
+      repeat,
+      delay_ms: params.delay_ms ?? 35,
+    });
+    this.telemetry.recordEvent({
+      tool: "hands_scroll",
+      mode: "foreground",
+      app: params.app,
+      window_id: params.window_id,
+      summary: `scroll (${params.delta_x ?? 0},${delta_y})${repeat > 1 ? ` ×${repeat}` : ""}`,
+      duration_ms: Date.now() - start,
+      ok: true,
+    });
+    return res;
+  }
+
+  public async dragTarget(params: {
+    app?: string;
+    window_id?: number;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    duration_ms?: number;
+  }): Promise<unknown> {
+    this.assertCanMutate("drag");
+    if (params.app) this.assertAppAllowedWithRuntime(params.app);
+    await this.ensureTargetFocused({ app: params.app, window_id: params.window_id });
+    const start = Date.now();
+    const res = await this.driver.call("drag", {
+      x1: params.x1,
+      y1: params.y1,
+      x2: params.x2,
+      y2: params.y2,
+      duration_ms: params.duration_ms ?? 250,
+    });
+    this.telemetry.recordEvent({
+      tool: "hands_drag",
+      mode: "foreground",
+      app: params.app,
+      window_id: params.window_id,
+      summary: `drag (${Math.round(params.x1)},${Math.round(params.y1)})→(${Math.round(params.x2)},${Math.round(params.y2)})`,
       duration_ms: Date.now() - start,
       ok: true,
     });
@@ -886,7 +1040,7 @@ export class HandsEngine {
         }
 
         try {
-          const data = await this.executeStep(step, latestSnapshotId);
+          const data = await this.executeStep(step, latestSnapshotId, activeApp, activeWindowId);
           if (data && typeof data === "object") {
             const obj = data as {
               snapshot_id?: unknown;
@@ -1021,11 +1175,14 @@ export class HandsEngine {
 
   private async executeStep(
     step: BatchStep,
-    fallbackSnapshotId?: string
+    fallbackSnapshotId?: string,
+    fallbackApp?: string,
+    fallbackWindowId?: number
   ): Promise<unknown> {
     switch (step.action) {
       case "focus_app":
-        this.safety.assertAppAllowed(step.app);
+        this.assertCanMutate("focus_app");
+        this.assertAppAllowedWithRuntime(step.app);
         return this.driver.call<FocusAppResult>("focus_app", {
           app: step.app,
           pid: step.pid,
@@ -1035,6 +1192,8 @@ export class HandsEngine {
       case "click":
         return this.clickTarget({
           ...step,
+          app: step.app ?? (step.ref ? undefined : fallbackApp),
+          window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
           snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
           button: step.button ?? "left",
           click_count: step.click_count ?? 1,
@@ -1042,6 +1201,8 @@ export class HandsEngine {
       case "double_click":
         return this.clickTarget({
           ...step,
+          app: step.app ?? (step.ref ? undefined : fallbackApp),
+          window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
           snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
           button: "left",
           click_count: 2,
@@ -1049,6 +1210,8 @@ export class HandsEngine {
       case "right_click":
         return this.clickTarget({
           ...step,
+          app: step.app ?? (step.ref ? undefined : fallbackApp),
+          window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
           snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
           button: "right",
           click_count: 1,
@@ -1056,11 +1219,15 @@ export class HandsEngine {
       case "type_text":
         return this.typeText({
           ...step,
+          app: step.app ?? (step.ref ? undefined : fallbackApp),
+          window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
           snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
         });
       case "press_key":
       case "key":
         return this.pressKeyOrChord({
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? fallbackWindowId,
           key: step.key,
           keys: step.keys,
           modifiers: step.modifiers,
@@ -1068,13 +1235,17 @@ export class HandsEngine {
           delay_ms: step.delay_ms,
         });
       case "hotkey":
-        return this.driver.call("hotkey", {
+        return this.pressKeyOrChord({
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? fallbackWindowId,
           keys: step.keys,
           repeat: step.repeat ?? 1,
           delay_ms: step.delay_ms ?? 40,
         });
       case "scroll":
-        return this.driver.call("scroll", {
+        return this.scrollTarget({
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? fallbackWindowId,
           x: step.x,
           y: step.y,
           delta_x: step.delta_x ?? 0,
@@ -1083,7 +1254,9 @@ export class HandsEngine {
           delay_ms: step.delay_ms ?? 35,
         });
       case "drag":
-        return this.driver.call("drag", {
+        return this.dragTarget({
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? fallbackWindowId,
           x1: step.x1,
           y1: step.y1,
           x2: step.x2,

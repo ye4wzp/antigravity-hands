@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-let DRIVER_VERSION = "0.7.3"
+let DRIVER_VERSION = "0.7.4"
 let outputQueue = DispatchQueue(label: "com.antigravity.hands.stdout")
 let jsonEncoder: JSONEncoder = {
     let enc = JSONEncoder()
@@ -281,11 +281,10 @@ func handleRequest(_ req: DriverRequest) {
     }
 }
 
-// Bootstrap AppKit in accessory mode (no Dock icon) so HUD windows & global Esc monitors work seamlessly.
+// Bootstrap AppKit in accessory mode (no Dock icon) so HUD windows & on-demand Esc monitors work seamlessly.
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 registerPidFile()
-SafetyGuard.shared.installMonitorsOnMainThread()
 
 // Allow Antigravity Stop hook to signal instant HUD hide + modifier release via SIGUSR1 (<1ms).
 signal(SIGUSR1, SIG_IGN)

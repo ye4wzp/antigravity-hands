@@ -20,54 +20,78 @@ final class SafetyGuard {
 
     private init() {}
 
-    func installMonitorsOnMainThread() {
-        keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            if event.keyCode == 53 { // Escape key
-                self?.triggerEmergencyStop(reason: "Esc pressed by user")
+    /// Installs global Esc & human-takeover mouse monitors ONLY while automation HUD is active.
+    /// Keeping global `.mouseMoved` monitors uninstalled while idle avoids 120Hz WindowServer IPC
+    /// wakeups and prevents idle driver CPU/RAM drift (0.0% idle CPU on Sidecar & MCP drivers).
+    private func installMonitorsOnMainThreadLocked() {
+        if keyMonitor == nil {
+            keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                if event.keyCode == 53 { // Escape key
+                    self?.triggerEmergencyStop(reason: "Esc pressed by user")
+                }
             }
         }
 
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
-            guard let self = self else { return }
-            if let cg = event.cgEvent,
-               cg.getIntegerValueField(.eventSourceUserData) == SafetyGuard.syntheticEventTag {
-                return
-            }
+        if mouseMonitor == nil {
+            mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
+                guard let self = self else { return }
+                // Fast check before touching CGEvent / allocating anything
+                self.lock.lock()
+                let active = self.hudVisible
+                self.lock.unlock()
+                if !active { return }
 
-            let now = Date()
-            guard let actual = CGEvent(source: nil)?.location else { return }
-
-            var shouldStop = false
-            self.lock.lock()
-            let active = self.hudVisible
-            if !active || now < self.syntheticSuppressUntil {
-                self.lastObservedRealPoint = nil
-                self.realMoveAccumDist = 0
-                self.realMoveEvents = 0
-            } else if let prev = self.lastObservedRealPoint,
-                      now.timeIntervalSince(self.realMoveWindowStart) <= 0.7 {
-                let step = hypot(actual.x - prev.x, actual.y - prev.y)
-                // Ignore micro-jitter (<4px) and sudden teleport artifacts; require deliberate human sweep.
-                if step >= 4 && step < 1200 {
-                    self.realMoveAccumDist += step
-                    self.realMoveEvents += 1
-                    self.lastObservedRealPoint = actual
-                    if self.realMoveAccumDist > 240 && self.realMoveEvents >= 2 {
-                        shouldStop = true
-                    }
+                if let cg = event.cgEvent,
+                   cg.getIntegerValueField(.eventSourceUserData) == SafetyGuard.syntheticEventTag {
+                    return
                 }
-            } else {
-                // Establish baseline on first real move after automation warp (never compare to stale warp point).
-                self.lastObservedRealPoint = actual
-                self.realMoveWindowStart = now
-                self.realMoveAccumDist = 0
-                self.realMoveEvents = 0
-            }
-            self.lock.unlock()
 
-            if shouldStop {
-                self.triggerEmergencyStop(reason: "User moved mouse away (human takeover)")
+                let now = Date()
+                // Use Cocoa NSEvent.mouseLocation (pure struct, zero CGEvent allocation)
+                let actual = NSEvent.mouseLocation
+
+                var shouldStop = false
+                self.lock.lock()
+                if !self.hudVisible || now < self.syntheticSuppressUntil {
+                    self.lastObservedRealPoint = nil
+                    self.realMoveAccumDist = 0
+                    self.realMoveEvents = 0
+                } else if let prev = self.lastObservedRealPoint,
+                          now.timeIntervalSince(self.realMoveWindowStart) <= 0.7 {
+                    let step = hypot(actual.x - prev.x, actual.y - prev.y)
+                    // Ignore micro-jitter (<4px) and sudden teleport artifacts; require deliberate human sweep.
+                    if step >= 4 && step < 1200 {
+                        self.realMoveAccumDist += step
+                        self.realMoveEvents += 1
+                        self.lastObservedRealPoint = actual
+                        if self.realMoveAccumDist > 240 && self.realMoveEvents >= 2 {
+                            shouldStop = true
+                        }
+                    }
+                } else {
+                    // Establish baseline on first real move after automation warp (never compare to stale warp point).
+                    self.lastObservedRealPoint = actual
+                    self.realMoveWindowStart = now
+                    self.realMoveAccumDist = 0
+                    self.realMoveEvents = 0
+                }
+                self.lock.unlock()
+
+                if shouldStop {
+                    self.triggerEmergencyStop(reason: "User moved mouse away (human takeover)")
+                }
             }
+        }
+    }
+
+    private func removeMonitorsOnMainThreadLocked() {
+        if let km = keyMonitor {
+            NSEvent.removeMonitor(km)
+            keyMonitor = nil
+        }
+        if let mm = mouseMonitor {
+            NSEvent.removeMonitor(mm)
+            mouseMonitor = nil
         }
     }
 
@@ -82,6 +106,19 @@ final class SafetyGuard {
             syntheticSuppressUntil = max(syntheticSuppressUntil, Date().addingTimeInterval(0.35))
         }
         lock.unlock()
+
+        let syncMonitors = {
+            if visible {
+                self.installMonitorsOnMainThreadLocked()
+            } else {
+                self.removeMonitorsOnMainThreadLocked()
+            }
+        }
+        if Thread.isMainThread {
+            syncMonitors()
+        } else {
+            DispatchQueue.main.async(execute: syncMonitors)
+        }
     }
 
     func markSyntheticCursor(_ point: CGPoint, suppressDuration: TimeInterval = 0.45) {

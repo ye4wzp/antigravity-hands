@@ -34,6 +34,7 @@ export interface FocusAppResult {
   bounds?: Rect;
   unminimized?: boolean;
   relaunched?: boolean;
+  is_frontmost?: boolean;
   detail?: string;
 }
 
@@ -143,6 +144,7 @@ export type DriverErrorCode =
   | "emergency_stop"
   | "window_not_found"
   | "window_not_visible"
+  | "focus_mismatch"
   | "element_not_found"
   | "stale_snapshot"
   | "secure_field_refused"
@@ -272,6 +274,8 @@ export type BatchStep =
     }
   | {
       action: "press_key" | "key";
+      app?: string;
+      window_id?: number;
       key?: string;
       keys?: string[];
       modifiers?: string[];
@@ -280,12 +284,16 @@ export type BatchStep =
     }
   | {
       action: "hotkey";
+      app?: string;
+      window_id?: number;
       keys: string[];
       repeat?: number;
       delay_ms?: number;
     }
   | {
       action: "scroll";
+      app?: string;
+      window_id?: number;
       x: number;
       y: number;
       delta_x?: number;
@@ -295,6 +303,8 @@ export type BatchStep =
     }
   | {
       action: "drag";
+      app?: string;
+      window_id?: number;
       x1: number;
       y1: number;
       x2: number;

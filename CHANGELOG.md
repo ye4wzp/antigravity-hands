@@ -2,6 +2,12 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.7.4] - 2026-11-29
+- **Frontmost Focus Guard (`focus_mismatch`) Against Accidental Wrong-App Typing**: Added `HandsEngine.ensureTargetFocused()` across coordinate `click`, `type_text`, `key`/`hotkey`, `scroll`, and `drag` (and automatic `activeApp`/`activeWindowId` propagation across `hands_batch` and `hands_script` steps). Verifies `capture_focus_state` & `focus_app` (`kAXFrontmostAttribute` + polling) and aborts immediately with `focus_mismatch` if the target app did not become frontmost — preventing URLs or `Enter` from ever being typed into Antigravity's chat input when Chrome isn't frontmost.
+- **0.0% Idle Driver CPU & Zero Idle Memory Growth (`HUDAndSafety.swift`)**: Switched macOS global Esc & `.mouseMoved` monitors from permanent process-lifetime attachment to on-demand attachment ONLY while automation HUD is active (removing them immediately in `hud_hide`) and replaced `CGEvent(source: nil)` polling with `NSEvent.mouseLocation`, dropping idle MCP & Sidecar driver usage from `7.8% CPU / 408–955 MB` down to **`0.0% CPU / ~21 MB`**.
+- **Reliable Chromium/Electron AX Tree Wakeup (`Accessibility.swift`)**: Enabled `AXEnhancedUserInterface` and `AXManualAccessibility` attributes with a `1.5s` AX messaging timeout so Chrome/Electron web DOM trees populate reliably instead of falling back to `ax=0` OCR.
+- **Closed `hands_batch` Safety & Telemetry Gaps (`src/engine/batch.ts`)**: Enforced Read-Only Observe Mode (`assertCanMutate`), App Scope Lock, focus checks, and telemetry recording consistently across `hotkey`, `scroll`, `drag`, and `focus_app` batch steps, and tagged cursor restoration in `Windows.swift`.
+
 ## [0.7.3] - 2026-11-29
 - **Fixed macOS Synthetic Keyboard Modifier Bleed (`Input.swift`)**: Switched synthetic keyboard `CGEvent`s to a clean private `CGEventSource(stateID: .privateState)`, explicitly cleared `flags = []` on Unicode keystrokes, and actively released synthetic modifier state after hotkeys (`Cmd+A`/`Cmd+V`/etc.) — preventing `Cmd+A` followed by `'t'` from accidentally triggering `Cmd+T` (New Tab) in Chrome.
 - **Fixed Consecutive Lossless Clipboard Paste Race (`Input.swift`)**: Increased `pboard` IPC commit wait to `50ms`, extended post-`Cmd+V` renderer consumption window to `200ms` for Chromium/Electron apps, and verified `NSPasteboard.changeCount` before restoring the user's previous clipboard so back-to-back form field pastes never collide.

@@ -167,6 +167,7 @@ struct FocusAppResultDTO: Encodable {
     let bounds: RectDTO?
     let unminimized: Bool
     let relaunched: Bool
+    let is_frontmost: Bool
     let detail: String
 }
 

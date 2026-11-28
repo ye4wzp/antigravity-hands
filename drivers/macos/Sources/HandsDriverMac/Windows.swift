@@ -335,13 +335,20 @@ enum WindowManager {
             throw DriverError.windowNotFound("Process \(target.pid) is no longer running.")
         }
 
-        // Step 1: Unhide & activate
-        DispatchQueue.main.sync {
-            if running.isHidden {
-                running.unhide()
+        // Step 1: Unhide & activate (accessory background drivers pair activate with AXFrontmost)
+        let activateOnce = {
+            DispatchQueue.main.sync {
+                if running.isHidden {
+                    running.unhide()
+                }
+                _ = running.activate(options: [.activateAllWindows])
             }
-            _ = running.activate(options: [.activateAllWindows])
+            if Permissions.hasAccessibility() {
+                let appEl = AXUIElementCreateApplication(pid_t(target.pid))
+                AXUIElementSetAttributeValue(appEl, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
         }
+        activateOnce()
 
         // Step 2: Un-minimize & AXRaise via Accessibility API
         if Permissions.hasAccessibility() {
@@ -372,12 +379,17 @@ enum WindowManager {
                 relaunched = true
                 fresh = waitForOnScreenWindow(pid: target.pid, app: target.app, timeout: 0.85)
             }
-            DispatchQueue.main.sync {
-                _ = running.activate(options: [.activateAllWindows])
-            }
+            activateOnce()
         }
 
         let finalWin = fresh ?? (try? resolveWindow(app: target.app, pid: target.pid, windowId: nil)) ?? target
+
+        // Step 5: Verify target app actually became frontmost (retry activation once if macOS lagged)
+        var isFrontmost = waitForFrontmost(pid: finalWin.pid, timeout: 0.25)
+        if !isFrontmost {
+            activateOnce()
+            isFrontmost = waitForFrontmost(pid: finalWin.pid, timeout: 0.25)
+        }
 
         return FocusAppResultDTO(
             ok: true,
@@ -388,8 +400,20 @@ enum WindowManager {
             bounds: finalWin.bounds.width > 0 ? finalWin.bounds : nil,
             unminimized: unminimized,
             relaunched: relaunched,
-            detail: "Focused \(finalWin.app)\(finalWin.window_id > 0 ? " (#\(finalWin.window_id))" : "")"
+            is_frontmost: isFrontmost,
+            detail: "Focused \(finalWin.app)\(finalWin.window_id > 0 ? " (#\(finalWin.window_id))" : "")\(isFrontmost ? "" : " (not frontmost)")"
         )
+    }
+
+    private static func waitForFrontmost(pid: Int, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(pid) {
+                return true
+            }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(pid)
     }
 
     private static func waitForOnScreenWindow(pid: Int, app: String, timeout: TimeInterval) -> WindowInfoDTO? {
@@ -442,7 +466,10 @@ enum WindowManager {
         }
 
         if let pt = cursor {
-            CGWarpMouseCursorPosition(CGPoint(x: pt.x, y: pt.y))
+            let cgPt = CGPoint(x: pt.x, y: pt.y)
+            SafetyGuard.shared.markSyntheticCursor(cgPt)
+            CGWarpMouseCursorPosition(cgPt)
+            CGAssociateMouseAndMouseCursorPosition(1)
         }
 
         return SimpleOKDTO(ok: true, detail: "Restored focus/cursor state")

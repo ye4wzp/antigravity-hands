@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { HandsEngine, formatWindowsCompact } from "../src/engine/batch.js";
 import { pickBestOcrLine, stripOcrIconNoise } from "../src/engine/matcher.js";
 import { SnapshotStore } from "../src/engine/snapshot.js";
 import { SafetyPolicyEngine } from "../src/safety/policy.js";
+import { TelemetryStore } from "../src/sidecar/telemetry.js";
 import {
   HandsError,
   type AxSnapshotResult,
@@ -16,6 +20,8 @@ class MockDriver implements IDriverClient {
   public calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
   public failNextAxAction = false;
   public sparseAx = false;
+  public frontmostApp = "Terminal";
+  public frontmostPid = 99;
 
   async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
     this.calls.push({ method, params });
@@ -140,18 +146,24 @@ class MockDriver implements IDriverClient {
         }
         return { ok: true } as T;
       case "capture_focus_state":
-        return { pid: 99, app: "Terminal", cursor: { x: 50, y: 50 } } as T;
-      case "focus_app":
+        return { pid: this.frontmostPid, app: this.frontmostApp, cursor: { x: 50, y: 50 } } as T;
+      case "focus_app": {
+        const focusedApp = String(params?.app ?? "WPS Office");
+        const focusedPid = typeof params?.pid === "number" ? params.pid : 42;
+        this.frontmostApp = focusedApp;
+        this.frontmostPid = focusedPid;
         return {
           ok: true,
-          app: String(params?.app ?? "WPS Office"),
-          pid: 42,
+          app: focusedApp,
+          pid: focusedPid,
           window_id: 44590,
-          title: "WPS Office",
+          title: focusedApp,
           bounds: { x: 0, y: 37, width: 1512, height: 847 },
           unminimized: true,
           relaunched: false,
+          is_frontmost: true,
         } as T;
+      }
       default:
         return { ok: true } as T;
     }
@@ -394,5 +406,75 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
       "should not use silent background AXSetValue on Google Chrome"
     );
     assert.ok(driver.calls.some((c) => c.method === "type_text"));
+  });
+
+  it("auto-focuses target app on coordinate click/type/key and aborts with focus_mismatch if wrong app stays frontmost", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const stuckFrontDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "capture_focus_state") {
+          return { pid: 9999, app: "Antigravity" } as T;
+        }
+        if (method === "focus_app") {
+          return {
+            ok: true,
+            app: "Google Chrome",
+            pid: 537,
+            window_id: 138,
+            is_frontmost: false,
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const engine = new HandsEngine(stuckFrontDriver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    await assert.rejects(
+      () => engine.clickTarget({ app: "Google Chrome", x: 508, y: 101 }),
+      (err: unknown) => (err as { code?: string })?.code === "focus_mismatch"
+    );
+    await assert.rejects(
+      () => engine.typeText({ app: "Google Chrome", text: "https://dash.cloudflare.com" }),
+      (err: unknown) => (err as { code?: string })?.code === "focus_mismatch"
+    );
+    await assert.rejects(
+      () => engine.pressKeyOrChord({ app: "Google Chrome", key: "enter" }),
+      (err: unknown) => (err as { code?: string })?.code === "focus_mismatch"
+    );
+
+    assert.equal(
+      calls.some((c) => c.method === "click" || c.method === "type_text" || c.method === "press_key"),
+      false,
+      "must never send click/type/enter when Antigravity remained frontmost"
+    );
+  });
+
+  it("enforces Read-Only Mode and focus checks on hands_batch hotkey and scroll steps", async () => {
+    const driver = new MockDriver();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-batch-ro-"));
+    try {
+      const telemetry = new TelemetryStore({ dir: tmpDir, enabled: true });
+      telemetry.updateRuntimePolicy({ read_only: true });
+      const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine(), telemetry);
+
+      const hkRes = await engine.runBatch({
+        show_hud: false,
+        steps: [{ action: "hotkey", keys: ["cmd", "a"] }],
+      });
+      assert.equal(hkRes.ok, false);
+      assert.match(hkRes.aborted_reason ?? "", /policy_blocked/);
+
+      const scRes = await engine.runBatch({
+        show_hud: false,
+        steps: [{ action: "scroll", x: 500, y: 400, delta_y: -200 }],
+      });
+      assert.equal(scRes.ok, false);
+      assert.match(scRes.aborted_reason ?? "", /policy_blocked/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

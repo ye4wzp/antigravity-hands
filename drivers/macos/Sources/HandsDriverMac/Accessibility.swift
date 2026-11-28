@@ -53,6 +53,11 @@ enum AccessibilityEngine {
         try Permissions.requireAccessibility()
         let winInfo = try WindowManager.resolveWindow(app: app, pid: nil, windowId: windowId)
         let appEl = AXUIElementCreateApplication(pid_t(winInfo.pid))
+        // Prevent hung apps from stalling AX IPC for macOS's default 6s timeout
+        AXUIElementSetMessagingTimeout(appEl, 1.5)
+        // Wake Chromium/Chrome/Electron lazy web-DOM accessibility trees reliably
+        AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
         let rootWindow = findMatchingAxWindow(appEl: appEl, winInfo: winInfo) ?? appEl
         let rootTitle = stringAttr(rootWindow, kAXTitleAttribute) ?? winInfo.title

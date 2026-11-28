@@ -105,6 +105,8 @@ export class HandsScriptRunner {
     let ops = 0;
     let timedOut = false;
     let lastScreenshot: ScreenshotResult | undefined;
+    let activeApp: string | undefined;
+    let activeWindowId: number | undefined;
 
     this.telemetry.setActive(true, "hands_script starting");
 
@@ -184,6 +186,8 @@ export class HandsScriptRunner {
           launch: params.launch ?? true,
         });
         if (res.bounds) this.activeHudBounds = res.bounds;
+        if (res.app) activeApp = res.app;
+        if (typeof res.window_id === "number" && res.window_id > 0) activeWindowId = res.window_id;
         return res;
       },
 
@@ -203,6 +207,8 @@ export class HandsScriptRunner {
         await guardOp(`observe(${params.app ?? ""})`);
         const res = await this.engine.observe(params);
         if (res.window_bounds) this.activeHudBounds = res.window_bounds;
+        if (res.app) activeApp = res.app;
+        if (typeof res.window_id === "number" && res.window_id > 0) activeWindowId = res.window_id;
         const rawLines = res.compact.split("\n");
         const cleanLines: string[] = [];
         const seenText = new Set<string>();
@@ -298,18 +304,24 @@ export class HandsScriptRunner {
 
       click: async (target: string | Record<string, unknown>) => {
         const p = normalizeClickArg(target);
+        if (!p.ref && !p.app && activeApp) p.app = activeApp;
+        if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
         await guardOp(`click(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
         return this.engine.clickTarget(p);
       },
 
       doubleClick: async (target: string | Record<string, unknown>) => {
         const p = normalizeClickArg(target, { click_count: 2 });
+        if (!p.ref && !p.app && activeApp) p.app = activeApp;
+        if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
         await guardOp(`doubleClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
         return this.engine.clickTarget(p);
       },
 
       rightClick: async (target: string | Record<string, unknown>) => {
         const p = normalizeClickArg(target, { button: "right" });
+        if (!p.ref && !p.app && activeApp) p.app = activeApp;
+        if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
         await guardOp(`rightClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
         return this.engine.clickTarget(p);
       },
@@ -318,23 +330,29 @@ export class HandsScriptRunner {
         text: string,
         target?: string | Record<string, unknown>
       ) => {
-        const extra =
+        const extra: Record<string, unknown> =
           typeof target === "string"
             ? { ref: target }
-            : (target ?? {});
+            : { ...(target ?? {}) };
+        if (!extra.ref && !extra.app && activeApp) extra.app = activeApp;
+        if (!extra.ref && extra.window_id === undefined && activeWindowId !== undefined) {
+          extra.window_id = activeWindowId;
+        }
         await guardOp(`type(${text.length} chars)`);
         return this.engine.typeText({ text, ...extra });
       },
 
       key: async (
         keyOrChord: string | string[],
-        opts?: { modifiers?: string[]; repeat?: number; delay_ms?: number }
+        opts?: { app?: string; window_id?: number; modifiers?: string[]; repeat?: number; delay_ms?: number }
       ) => {
         const isChord = Array.isArray(keyOrChord);
         const desc = isChord ? keyOrChord.join("+") : keyOrChord;
         const rep = opts?.repeat ?? 1;
         await guardOp(`key(${desc}${rep > 1 ? ` x${rep}` : ""})`);
         return this.engine.pressKeyOrChord({
+          app: opts?.app ?? activeApp,
+          window_id: opts?.window_id ?? activeWindowId,
           key: isChord ? undefined : keyOrChord,
           keys: isChord ? keyOrChord : undefined,
           modifiers: opts?.modifiers,
@@ -347,12 +365,13 @@ export class HandsScriptRunner {
         x: number,
         y: number,
         deltaY = -120,
-        opts?: { delta_x?: number; repeat?: number; delay_ms?: number }
+        opts?: { app?: string; window_id?: number; delta_x?: number; repeat?: number; delay_ms?: number }
       ) => {
-        this.engine.assertCanMutate("scroll");
         const rep = opts?.repeat ?? 1;
         await guardOp(`scroll(${deltaY}${rep > 1 ? ` x${rep}` : ""})`);
-        return this.driver.call("scroll", {
+        return this.engine.scrollTarget({
+          app: opts?.app ?? activeApp,
+          window_id: opts?.window_id ?? activeWindowId,
           x,
           y,
           delta_x: opts?.delta_x ?? 0,
@@ -369,9 +388,16 @@ export class HandsScriptRunner {
         y2: number,
         durationMs = 250
       ) => {
-        this.engine.assertCanMutate("drag");
         await guardOp("drag");
-        return this.driver.call("drag", { x1, y1, x2, y2, duration_ms: durationMs });
+        return this.engine.dragTarget({
+          app: activeApp,
+          window_id: activeWindowId,
+          x1,
+          y1,
+          x2,
+          y2,
+          duration_ms: durationMs,
+        });
       },
 
       wait: async (ms: number) => {
