@@ -46,8 +46,9 @@ Use the `antigravity-hands_cua` MCP tools to inspect and operate desktop apps re
 
 ## Speed & Safety Heuristics
 
-1. **Always batch multi-step workflows into ONE `hands_script`**:
+1. **Always batch multi-step workflows, forms, and multi-page web wizards into ONE `hands_script`** (avoids 30s+ per-turn LLM round-trips! Note: clicks inside web browsers automatically use real pointer clicks rather than silent `AXPress` so React/Vue controls trigger reliably):
    ```js
+   // Example A: Desktop app navigation
    await hands.focus("WPS Office");
    await hands.doubleClick({ app: "WPS Office", ocr_text: "目标文件.pptx" });
    await hands.waitFor({ app: "WPS Office", ocr_text: "/38", timeout_ms: 8000 });
@@ -55,6 +56,19 @@ Use the `antigravity-hands_cua` MCP tools to inspect and operate desktop apps re
    await hands.wait(250);
    const p30 = await hands.observe("WPS Office");
    return { title: p30.window_title, lines: p30.lines.slice(0, 10) };
+
+   // Example B: Repeated browser form rows in ONE turn (instead of 10+ single-step turns)
+   for (const rec of [{ name: "@", ip: "1.2.3.4" }, { name: "www", ip: "1.2.3.4" }]) {
+     let obs = await hands.observe("Google Chrome");
+     await hands.click(obs.findItem("添加记录").ref);
+     await hands.wait(400);
+     obs = await hands.observe("Google Chrome");
+     await hands.type(rec.name, { ref: obs.findItem("名称").ref });
+     await hands.type(rec.ip, { ref: obs.findItem("IPv4").ref });
+     await hands.click(obs.findItem("保存").ref);
+     await hands.wait(600);
+   }
+   return (await hands.observe("Google Chrome")).lines.slice(0, 20);
    ```
 2. **Never manually calculate thumbnail scroll offsets**: Use `hands.key("pagedown", { repeat: N - 1, delay_ms: 35 })` or `home`/`end` shortcuts.
 3. **Safety & Interrupts**:

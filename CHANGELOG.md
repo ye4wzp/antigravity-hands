@@ -2,6 +2,12 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [0.7.2] - 2026-11-29
+- **Fixed macOS Driver Memory Leak During Long Live Preview Sessions (-93% RAM)**: Wrapped every request in `main.swift`'s background stdin loop inside `autoreleasepool` and replaced AppKit `NSBitmapImageRep` encoding with direct CoreGraphics `ImageIO` (`CGImageDestinationCreateWithData`), eliminating unbounded autorelease memory growth (120-frame live benchmark plateaued flat at ~102 MB vs 1.49 GB before).
+- **39× Faster ScreenCaptureKit Window Capture (2,741ms → 70ms median)**: Passed `maxWidth` directly into `SCStreamConfiguration` for GPU-side downscaling (with `queueDepth = 1`, `onScreenWindowsOnly: true` fast path, and `1.8s` timeout guard), preventing IOSurface pool exhaustion and 2.5s ScreenCaptureKit timeouts during continuous live streaming.
+- **3-Tier Adaptive Sidecar Idle Backoff**: Upgraded `HandsSidecarServer` live streaming to automatically step down from `0.75s` (active) → `2.2s` (warm idle) → `5.0s` (deep idle after 90s + 5 identical frames), while instantly snapping back to `180ms` post-action refresh on any desktop activity.
+- **Stronger Multi-Step `hands_script` Batching Guidance**: Updated `plugin/rules/AGENTS.md` and `plugin/skills/computer-use/SKILL.md` with repeated web-form and multi-page wizard `hands_script` patterns to cut multi-turn LLM round-trip latency.
+
 ## [0.7.1] - 2026-11-29
 - **True Real-Time Sidecar Live Preview (`Hands Live Console`)**: Added an adaptive background viewport streaming engine (`ScreenCaptureKit` on macOS, zero focus stealing, zero MCP latency overhead) that streams live target window frames over SSE (~180ms post-action refresh, ~0.75s active / ~2.2s idle with pixel deduplication and zero-flicker double-buffered swapping) without flooding milestone `frame_history` or timeline stats.
 - **Sidecar Live Controls & Window Pinning (`POST /api/live`)**: Added a `● Live: ON / ○ Live: PAUSED` toggle, pulsing `LIVE` cadence badge, and per-window **`Watch`** button in the Windows tab to pin live preview to any window without bringing it to the foreground.

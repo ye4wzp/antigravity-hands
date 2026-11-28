@@ -1,7 +1,10 @@
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
+import ImageIO
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import Vision
 
 enum CaptureAndOCR {
@@ -15,7 +18,7 @@ enum CaptureAndOCR {
 
     /// Captures a window or screen using in-memory Apple ScreenCaptureKit (zero disk IO, ~5x faster),
     /// with seamless fallback to `/usr/sbin/screencapture -l` if ScreenCaptureKit cannot grab the window.
-    static func captureRaw(app: String?, windowId: Int?) throws -> CapturedWindow {
+    static func captureRaw(app: String?, windowId: Int?, maxWidth: Int = 0) throws -> CapturedWindow {
         try Permissions.requireScreenRecording()
 
         var targetApp: String? = app
@@ -37,8 +40,8 @@ enum CaptureAndOCR {
             )
         }
 
-        // Fast path: in-memory ScreenCaptureKit (macOS 14+)
-        if let scImage = captureViaScreenCaptureKit(windowId: targetWid, logicalBounds: logicalBounds) {
+        // Fast path: in-memory ScreenCaptureKit (macOS 14+), GPU-downscaled directly when maxWidth > 0
+        if let scImage = captureViaScreenCaptureKit(windowId: targetWid, logicalBounds: logicalBounds, maxWidth: maxWidth) {
             if let wid = targetWid, wid > 0, isBlankOrBlackImage(scImage) {
                 let label = targetApp ?? "target app"
                 throw DriverError.windowNotVisible(
@@ -136,7 +139,7 @@ enum CaptureAndOCR {
         return max(1.0, NSScreen.screens.first?.backingScaleFactor ?? 2.0)
     }
 
-    private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO) -> CGImage? {
+    private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO, maxWidth: Int = 0) -> CGImage? {
         guard #available(macOS 14.0, *) else { return nil }
 
         final class Box: @unchecked Sendable {
@@ -148,19 +151,25 @@ enum CaptureAndOCR {
         Task.detached {
             defer { sem.signal() }
             do {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                // Fast query skips desktop wallpaper/icon layers and off-Space windows first.
+                var content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                 let filter: SCContentFilter
-                let targetWidth: Int
-                let targetHeight: Int
+                var targetWidth: Int
+                var targetHeight: Int
 
                 if let wid = windowId, wid > 0 {
-                    guard let scWin = content.windows.first(where: { Int($0.windowID) == wid }) else {
+                    var scWin = content.windows.first(where: { Int($0.windowID) == wid })
+                    if scWin == nil {
+                        content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+                        scWin = content.windows.first(where: { Int($0.windowID) == wid })
+                    }
+                    guard let matchedWin = scWin else {
                         return
                     }
-                    filter = SCContentFilter(desktopIndependentWindow: scWin)
-                    let scale = backingScale(forCGRect: scWin.frame)
-                    targetWidth = max(1, Int((scWin.frame.width * scale).rounded()))
-                    targetHeight = max(1, Int((scWin.frame.height * scale).rounded()))
+                    filter = SCContentFilter(desktopIndependentWindow: matchedWin)
+                    let scale = backingScale(forCGRect: matchedWin.frame)
+                    targetWidth = max(1, Int((matchedWin.frame.width * scale).rounded()))
+                    targetHeight = max(1, Int((matchedWin.frame.height * scale).rounded()))
                 } else {
                     guard let display = content.displays.first else { return }
                     filter = SCContentFilter(display: display, excludingWindows: [])
@@ -168,9 +177,18 @@ enum CaptureAndOCR {
                     targetHeight = max(1, display.height)
                 }
 
+                // Let ScreenCaptureKit downscale directly on GPU to save ~80-90% IOSurface RAM & CPU.
+                if maxWidth > 0 && targetWidth > maxWidth {
+                    let ratio = Double(maxWidth) / Double(targetWidth)
+                    targetWidth = maxWidth
+                    targetHeight = max(1, Int((Double(targetHeight) * ratio).rounded()))
+                }
+
                 let cfg = SCStreamConfiguration()
                 cfg.width = min(targetWidth, 3840)
                 cfg.height = min(targetHeight, 2400)
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                cfg.queueDepth = 1
                 cfg.showsCursor = false
                 cfg.scalesToFit = true
                 if #available(macOS 14.2, *) {
@@ -183,8 +201,22 @@ enum CaptureAndOCR {
             }
         }
 
-        _ = sem.wait(timeout: .now() + 2.5)
+        _ = sem.wait(timeout: .now() + 1.8)
         return box.image
+    }
+
+    private static func encodeImage(_ image: CGImage, isJpeg: Bool, quality: Double = 0.80) -> Data? {
+        let out = NSMutableData()
+        let uti = (isJpeg ? UTType.jpeg : UTType.png).identifier as CFString
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, uti, 1, nil) else {
+            return nil
+        }
+        let opts: CFDictionary? = isJpeg
+            ? [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary
+            : nil
+        CGImageDestinationAddImage(dest, image, opts)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     static func screenshot(
@@ -195,48 +227,47 @@ enum CaptureAndOCR {
         annotate: Bool,
         languages: [String]
     ) throws -> ScreenshotResultDTO {
-        let cap = try captureRaw(app: app, windowId: windowId)
-        var finalImage = resizeIfNeeded(cap.cgImage, maxWidth: maxWidth)
-        let scaleX = cap.logicalBounds.width > 0 ? Double(finalImage.width) / cap.logicalBounds.width : 1.0
-        let scaleY = cap.logicalBounds.height > 0 ? Double(finalImage.height) / cap.logicalBounds.height : 1.0
+        try autoreleasepool {
+            // Keep full resolution only when annotate=true needs high-DPI Vision OCR;
+            // otherwise GPU-downscale directly to maxWidth inside ScreenCaptureKit.
+            let cap = try captureRaw(app: app, windowId: windowId, maxWidth: annotate ? 0 : maxWidth)
+            var finalImage = resizeIfNeeded(cap.cgImage, maxWidth: maxWidth)
+            let scaleX = cap.logicalBounds.width > 0 ? Double(finalImage.width) / cap.logicalBounds.width : 1.0
+            let scaleY = cap.logicalBounds.height > 0 ? Double(finalImage.height) / cap.logicalBounds.height : 1.0
 
-        var marks: [AnnotatedMarkDTO]? = nil
-        if annotate {
-            let collected = collectMarks(cap: cap, languages: languages)
-            if !collected.isEmpty {
-                finalImage = renderSetOfMarks(
-                    image: finalImage,
-                    logicalBounds: cap.logicalBounds,
-                    scaleX: scaleX,
-                    scaleY: scaleY,
-                    marks: collected
-                )
+            var marks: [AnnotatedMarkDTO]? = nil
+            if annotate {
+                let collected = collectMarks(cap: cap, languages: languages)
+                if !collected.isEmpty {
+                    finalImage = renderSetOfMarks(
+                        image: finalImage,
+                        logicalBounds: cap.logicalBounds,
+                        scaleX: scaleX,
+                        scaleY: scaleY,
+                        marks: collected
+                    )
+                }
+                marks = collected
             }
-            marks = collected
+
+            let isJpeg = format.lowercased() == "jpeg" || format.lowercased() == "jpg"
+            guard let data = encodeImage(finalImage, isJpeg: isJpeg, quality: 0.80) else {
+                throw DriverError.internalError("Failed to encode screenshot image.")
+            }
+
+            return ScreenshotResultDTO(
+                mime_type: isJpeg ? "image/jpeg" : "image/png",
+                data_base64: data.base64EncodedString(),
+                width: finalImage.width,
+                height: finalImage.height,
+                logical_bounds: cap.logicalBounds,
+                scale_x: scaleX,
+                scale_y: scaleY,
+                app: cap.app,
+                window_id: cap.windowId,
+                marks: marks
+            )
         }
-
-        let bitmap = NSBitmapImageRep(cgImage: finalImage)
-        let isJpeg = format.lowercased() == "jpeg" || format.lowercased() == "jpg"
-        let encodedData: Data? = isJpeg
-            ? bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
-            : bitmap.representation(using: .png, properties: [:])
-
-        guard let data = encodedData else {
-            throw DriverError.internalError("Failed to encode screenshot image.")
-        }
-
-        return ScreenshotResultDTO(
-            mime_type: isJpeg ? "image/jpeg" : "image/png",
-            data_base64: data.base64EncodedString(),
-            width: finalImage.width,
-            height: finalImage.height,
-            logical_bounds: cap.logicalBounds,
-            scale_x: scaleX,
-            scale_y: scaleY,
-            app: cap.app,
-            window_id: cap.windowId,
-            marks: marks
-        )
     }
 
     static func ocr(

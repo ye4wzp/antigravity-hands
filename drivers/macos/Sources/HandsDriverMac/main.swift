@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-let DRIVER_VERSION = "0.7.1"
+let DRIVER_VERSION = "0.7.2"
 let outputQueue = DispatchQueue(label: "com.antigravity.hands.stdout")
 let jsonEncoder: JSONEncoder = {
     let enc = JSONEncoder()
@@ -300,14 +300,16 @@ let stdinQueue = DispatchQueue(label: "com.antigravity.hands.stdin")
 stdinQueue.async {
     let decoder = JSONDecoder()
     while let line = readLine(strippingNewline: true) {
-        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { continue }
-        guard let data = trimmed.data(using: .utf8),
-              let req = try? decoder.decode(DriverRequest.self, from: data) else {
-            fputs("[antigravity-hands] Invalid JSON request line\n", stderr)
-            continue
+        autoreleasepool {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return }
+            guard let data = trimmed.data(using: .utf8),
+                  let req = try? decoder.decode(DriverRequest.self, from: data) else {
+                fputs("[antigravity-hands] Invalid JSON request line\n", stderr)
+                return
+            }
+            handleRequest(req)
         }
-        handleRequest(req)
     }
 
     cleanupPidFile()

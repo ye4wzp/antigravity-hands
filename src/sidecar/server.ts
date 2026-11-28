@@ -145,6 +145,7 @@ export interface HandsSidecarOptions {
   liveStream?: boolean;
   liveActiveIntervalMs?: number;
   liveIdleIntervalMs?: number;
+  liveDeepIdleIntervalMs?: number;
   liveMaxWidth?: number;
 }
 
@@ -159,6 +160,7 @@ export class HandsSidecarServer {
   private readonly uiHtml: string;
   private readonly liveActiveIntervalMs: number;
   private readonly liveIdleIntervalMs: number;
+  private readonly liveDeepIdleIntervalMs: number;
   private readonly liveMaxWidth: number;
 
   private server: Server | null = null;
@@ -181,6 +183,8 @@ export class HandsSidecarServer {
   private liveLastError: string | null = null;
   private lastLiveBuffer: Buffer | null = null;
   private lastLiveTargetKey = "";
+  private liveUnchangedStreak = 0;
+  private lastViewerInteractionAt = 0;
   private lastActionEventId = "";
   private lastActionAt = 0;
 
@@ -201,6 +205,7 @@ export class HandsSidecarServer {
     this.liveStreamEnabled = options?.liveStream ?? !process.env.NODE_TEST_CONTEXT;
     this.liveActiveIntervalMs = Math.max(50, options?.liveActiveIntervalMs ?? 750);
     this.liveIdleIntervalMs = Math.max(80, options?.liveIdleIntervalMs ?? 2200);
+    this.liveDeepIdleIntervalMs = Math.max(this.liveIdleIntervalMs, options?.liveDeepIdleIntervalMs ?? 5000);
     this.liveMaxWidth = Math.max(320, options?.liveMaxWidth ?? 960);
     this.preloadJs = loadHostPreloadJs();
     this.uiHtml = loadUiHtml();
@@ -362,13 +367,20 @@ export class HandsSidecarServer {
     const isPermError = Boolean(
       this.liveLastError && /permission|screen.?recording|denied|not granted/i.test(this.liveLastError)
     );
-    const recentlyActive =
-      state.active || (this.lastActionAt > 0 && Date.now() - this.lastActionAt < 8000);
+    const now = Date.now();
+    const lastActivity = Math.max(this.lastActionAt, this.lastViewerInteractionAt);
+    const recentlyActive = state.active || (lastActivity > 0 && now - lastActivity < 10_000);
+    const deepIdle =
+      !recentlyActive &&
+      this.liveUnchangedStreak >= 5 &&
+      (lastActivity === 0 || now - lastActivity >= 90_000);
     const intervalMs = isPermError
       ? 10_000
       : recentlyActive
         ? this.liveActiveIntervalMs
-        : this.liveIdleIntervalMs;
+        : deepIdle
+          ? this.liveDeepIdleIntervalMs
+          : this.liveIdleIntervalMs;
     return {
       enabled: this.liveStreamEnabled,
       streaming: !this.stopped && this.liveStreamEnabled && this.sseClients.size > 0,
@@ -492,12 +504,14 @@ export class HandsSidecarServer {
         !state.latest_frame?.annotated;
 
       if (isDuplicate) {
-        if (hadError) {
+        this.liveUnchangedStreak += 1;
+        if (hadError || this.liveUnchangedStreak === 5) {
           this.broadcastNow(this.telemetry.readState());
         }
         return;
       }
 
+      this.liveUnchangedStreak = 0;
       this.lastLiveBuffer = buf;
       this.lastLiveTargetKey = targetKey;
       this.liveFramesStreamed += 1;
@@ -553,6 +567,7 @@ export class HandsSidecarServer {
       if (latestAction && latestAction.id !== this.lastActionEventId) {
         this.lastActionEventId = latestAction.id;
         this.lastActionAt = Date.now();
+        this.liveUnchangedStreak = 0;
         if (this.liveStreamEnabled && !this.liveCaptureInFlight) {
           this.scheduleLiveTick(180);
         }
@@ -692,6 +707,8 @@ export class HandsSidecarServer {
         "X-Accel-Buffering": "no",
       });
       this.sseClients.add(res);
+      this.lastViewerInteractionAt = Date.now();
+      this.liveUnchangedStreak = 0;
       const state = this.telemetry.readState();
       res.write(`data: ${JSON.stringify(this.formatStatePayload(state))}\n\n`);
       if (this.liveStreamEnabled && !this.liveCaptureInFlight && !this.liveTimer) {
@@ -726,6 +743,8 @@ export class HandsSidecarServer {
       if (typeof body.enabled === "boolean") {
         this.liveStreamEnabled = body.enabled;
       }
+      this.lastViewerInteractionAt = Date.now();
+      this.liveUnchangedStreak = 0;
       this.liveLastError = null;
       if (!this.liveStreamEnabled) {
         this.clearLiveTimer();
