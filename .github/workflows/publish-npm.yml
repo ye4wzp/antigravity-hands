@@ -2,8 +2,9 @@ name: Publish npm
 
 on:
   workflow_dispatch:
-  release:
-    types: [published]
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -11,13 +12,30 @@ permissions:
 
 jobs:
   publish-npm:
-    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_NPM_OIDC == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.ENABLE_NPM_OIDC == 'true' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm --version && npm install
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: |
+          npm --version
+          npm install -g npm@latest
+          npm --version
+      - name: Install dependencies
+        run: npm ci
       - name: Publish to npm via Trusted Publishing (OIDC + Provenance)
-        run: npm publish --provenance --access public
+        run: |
+          PKG_NAME=$(node -p "require('./package.json').name")
+          PKG_VER=$(node -p "require('./package.json').version")
+          if npm view "${PKG_NAME}@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${PKG_VER} is already published on npm — skipping."
+            exit 0
+          fi
+          npm publish --provenance --access public
