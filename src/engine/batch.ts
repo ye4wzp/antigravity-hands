@@ -32,6 +32,18 @@ function centerOf(rect: Rect): { x: number; y: number } {
   };
 }
 
+/**
+ * Web browsers (Chrome/Safari/Arc/Edge/Firefox/Dia/Brave) frequently report AXPress
+ * success on web-DOM nodes without triggering React/Vue/SPA JS click listeners.
+ * Route browser clicks through real foreground pointer clicks so web UI interactions fire reliably.
+ */
+function isWebBrowserApp(appName?: string): boolean {
+  if (!appName) return false;
+  return /\b(chrome|chromium|safari|edge|arc|firefox|brave|dia|opera|vivaldi|atlas|comet)\b|浏览器/i.test(
+    appName
+  );
+}
+
 export function formatWindowsCompact(res: ListWindowsResult): string {
   const visible = res.windows.filter((w) => !w.is_minimized);
   const offscreen = res.windows.filter((w) => w.is_minimized);
@@ -478,6 +490,7 @@ export class HandsEngine {
 
       const canBackgroundPress =
         preferBg &&
+        !isWebBrowserApp(resolvedSnap.app) &&
         button === "left" &&
         clickCount === 1 &&
         resolvedNode.path.length > 0 &&

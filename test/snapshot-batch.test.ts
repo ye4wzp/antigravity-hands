@@ -354,4 +354,24 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
       "上传图片以自定义您的仓库社交媒体预览。"
     );
   });
+
+  it("skips silent background AXPress on web browsers so React/Vue web UI clicks fire reliably", async () => {
+    const driver = new MockDriver();
+    const engine = new HandsEngine(driver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    const snap = await engine.takeSnapshot({ app: "Google Chrome" });
+    const clickRes = await engine.clickTarget({
+      ref: "@e1",
+      snapshot_id: snap.snapshot_id,
+      prefer_background: true,
+    });
+
+    assert.equal(clickRes.method, "synthetic_click");
+    assert.equal(
+      driver.calls.some((c) => c.method === "ax_action"),
+      false,
+      "should not use silent background AXPress on Google Chrome"
+    );
+    assert.ok(driver.calls.some((c) => c.method === "click"));
+  });
 });

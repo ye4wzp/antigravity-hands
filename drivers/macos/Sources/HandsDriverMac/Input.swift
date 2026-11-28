@@ -14,15 +14,15 @@ enum InputEngine {
         let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
 
-        SafetyGuard.shared.markSyntheticCursor(point)
         DispatchQueue.main.async {
             HudOverlayController.shared.flashClick(x: x, y: y)
         }
-        postMouse(.mouseMoved, at: point, button: cgButton, clickState: 0)
-        Thread.sleep(forTimeInterval: 0.02)
+        moveHardwareCursor(to: point, button: cgButton)
+        Thread.sleep(forTimeInterval: 0.025)
 
         for step in 1...max(1, clickCount) {
             try SafetyGuard.shared.checkNotStopped()
+            SafetyGuard.shared.markSyntheticCursor(point)
             postMouse(downType, at: point, button: cgButton, clickState: Int64(step))
             Thread.sleep(forTimeInterval: 0.025)
             postMouse(upType, at: point, button: cgButton, clickState: Int64(step))
@@ -32,8 +32,7 @@ enum InputEngine {
         }
 
         if restoreCursor, let prev = previousCursor {
-            SafetyGuard.shared.markSyntheticCursor(prev)
-            CGWarpMouseCursorPosition(prev)
+            moveHardwareCursor(to: prev, button: .left)
         }
 
         return SimpleOKDTO(ok: true, detail: "Clicked (\(Int(x)), \(Int(y)))")
@@ -43,8 +42,7 @@ enum InputEngine {
         try Permissions.requireAccessibility()
         try SafetyGuard.shared.checkNotStopped()
         let pt = CGPoint(x: x, y: y)
-        SafetyGuard.shared.markSyntheticCursor(pt)
-        postMouse(.mouseMoved, at: pt, button: .left, clickState: 0)
+        moveHardwareCursor(to: pt, button: .left)
         return SimpleOKDTO(ok: true, detail: "Moved to (\(Int(x)), \(Int(y)))")
     }
 
@@ -57,8 +55,7 @@ enum InputEngine {
         let steps = max(8, min(40, durationMs / 15))
         let stepDelay = Double(max(60, durationMs)) / 1000.0 / Double(steps)
 
-        SafetyGuard.shared.markSyntheticCursor(start)
-        postMouse(.mouseMoved, at: start, button: .left, clickState: 0)
+        moveHardwareCursor(to: start, button: .left)
         Thread.sleep(forTimeInterval: 0.02)
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
 
@@ -71,6 +68,7 @@ enum InputEngine {
             Thread.sleep(forTimeInterval: stepDelay)
         }
 
+        SafetyGuard.shared.markSyntheticCursor(end)
         postMouse(.leftMouseUp, at: end, button: .left, clickState: 1)
         return SimpleOKDTO(ok: true, detail: "Dragged to (\(Int(x2)), \(Int(y2)))")
     }
@@ -80,14 +78,16 @@ enum InputEngine {
         try SafetyGuard.shared.checkNotStopped()
 
         let pt = CGPoint(x: x, y: y)
-        SafetyGuard.shared.markSyntheticCursor(pt)
-        postMouse(.mouseMoved, at: pt, button: .left, clickState: 0)
-        Thread.sleep(forTimeInterval: 0.015)
+        // Actually warp hardware pointer so scroll wheel targets the window under (x, y)
+        // instead of scrolling whichever window previously held the user's cursor.
+        moveHardwareCursor(to: pt, button: .left)
+        Thread.sleep(forTimeInterval: 0.02)
 
         let count = max(1, min(100, repeatCount))
         let delaySec = Double(max(10, min(1000, delayMs))) / 1000.0
         for i in 0..<count {
             try SafetyGuard.shared.checkNotStopped()
+            SafetyGuard.shared.markSyntheticCursor(pt)
             if let event = CGEvent(
                 scrollWheelEvent2Source: nil,
                 units: .pixel,
@@ -96,6 +96,7 @@ enum InputEngine {
                 wheel2: Int32(deltaX),
                 wheel3: 0
             ) {
+                event.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
                 event.post(tap: .cghidEventTap)
             }
             if i + 1 < count {
@@ -240,8 +241,16 @@ enum InputEngine {
         }
     }
 
+    private static func moveHardwareCursor(to point: CGPoint, button: CGMouseButton) {
+        SafetyGuard.shared.markSyntheticCursor(point)
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+        postMouse(.mouseMoved, at: point, button: button, clickState: 0)
+    }
+
     private static func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) {
         if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) {
+            ev.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
             if clickState > 0 {
                 ev.setIntegerValueField(.mouseEventClickState, value: clickState)
             }

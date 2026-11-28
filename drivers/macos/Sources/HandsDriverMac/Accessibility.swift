@@ -89,7 +89,18 @@ enum AccessibilityEngine {
             let subrole = extractString(rawVal(1)) ?? ""
             let isSecure = secureRoles.contains(role) || subrole == "AXSecureTextField"
             let bounds = extractRect(rawVal(2), rawVal(3)) ?? RectDTO(x: 0, y: 0, width: 0, height: 0)
-            let hasGeometry = bounds.width > 1 && bounds.height > 1
+            let hasGeometry =
+                bounds.x.isFinite && bounds.y.isFinite &&
+                bounds.width.isFinite && bounds.height.isFinite &&
+                bounds.width > 1 && bounds.height > 1
+            let visibleInViewport: Bool = {
+                guard hasGeometry else { return false }
+                guard rootBounds.width > 10 && rootBounds.height > 10 else { return true }
+                return (bounds.x + bounds.width) > (rootBounds.x - 4) &&
+                    bounds.x < (rootBounds.x + rootBounds.width + 4) &&
+                    (bounds.y + bounds.height) > (rootBounds.y - 4) &&
+                    bounds.y < (rootBounds.y + rootBounds.height + 4)
+            }()
 
             let title = extractString(rawVal(4)) ?? ""
             let desc = extractString(rawVal(5)) ?? ""
@@ -123,7 +134,7 @@ enum AccessibilityEngine {
             let isInformativeText = isStaticOrHeading &&
                 (!label.isEmpty || !(rawValue ?? "").isEmpty)
 
-            if hasGeometry && (isInteractive || isInformativeText) {
+            if visibleInViewport && (isInteractive || isInformativeText) {
                 let finalLabel = !label.isEmpty ? label : (rawValue ?? "")
                 let trimmedLabel = finalLabel.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cxBucket = Int((bounds.x + bounds.width / 2.0) / 16.0)

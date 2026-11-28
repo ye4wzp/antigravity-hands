@@ -29,7 +29,7 @@ enum Permissions {
     static func requireAccessibility() throws {
         if !hasAccessibility() {
             throw DriverError.permissionDenied(
-                "macOS Accessibility permission is not granted. Enable your terminal or Antigravity in System Settings -> Privacy & Security -> Accessibility, then restart."
+                "macOS Accessibility permission is not granted for the host app (Terminal / Antigravity). Open System Settings -> Privacy & Security -> Accessibility and enable it (if already checked after an app update, click '-' to remove and '+' to re-add it), then retry."
             )
         }
     }
@@ -37,7 +37,7 @@ enum Permissions {
     static func requireScreenRecording() throws {
         if !hasScreenRecording() {
             throw DriverError.permissionDenied(
-                "macOS Screen Recording permission is not granted. Enable your terminal or Antigravity in System Settings -> Privacy & Security -> Screen & System Audio Recording, then restart."
+                "macOS Screen Recording permission is not granted for the host app (Terminal / Antigravity). Open System Settings -> Privacy & Security -> Screen & System Audio Recording and enable it (re-add with '-' then '+' if stale after an update), then restart."
             )
         }
     }

@@ -4,12 +4,17 @@ import Foundation
 
 final class SafetyGuard {
     static let shared = SafetyGuard()
+    /// Magic tag stamped on CGEvent.eventSourceUserData for all driver-synthesized pointer events.
+    static let syntheticEventTag: Int64 = 0x4147484E // "AGHN"
 
     private let lock = NSLock()
     private var emergencyStopped = false
     private var hudVisible = false
-    private var lastSyntheticCursor: CGPoint?
-    private var lastSyntheticTime: Date = .distantPast
+    private var syntheticSuppressUntil: Date = .distantPast
+    private var lastObservedRealPoint: CGPoint?
+    private var realMoveWindowStart: Date = .distantPast
+    private var realMoveAccumDist: Double = 0
+    private var realMoveEvents: Int = 0
     private var keyMonitor: Any?
     private var mouseMonitor: Any?
 
@@ -22,20 +27,46 @@ final class SafetyGuard {
             }
         }
 
-        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] _ in
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
             guard let self = self else { return }
+            if let cg = event.cgEvent,
+               cg.getIntegerValueField(.eventSourceUserData) == SafetyGuard.syntheticEventTag {
+                return
+            }
+
+            let now = Date()
+            guard let actual = CGEvent(source: nil)?.location else { return }
+
+            var shouldStop = false
             self.lock.lock()
             let active = self.hudVisible
-            let expected = self.lastSyntheticCursor
-            let elapsed = Date().timeIntervalSince(self.lastSyntheticTime)
+            if !active || now < self.syntheticSuppressUntil {
+                self.lastObservedRealPoint = nil
+                self.realMoveAccumDist = 0
+                self.realMoveEvents = 0
+            } else if let prev = self.lastObservedRealPoint,
+                      now.timeIntervalSince(self.realMoveWindowStart) <= 0.7 {
+                let step = hypot(actual.x - prev.x, actual.y - prev.y)
+                // Ignore micro-jitter (<4px) and sudden teleport artifacts; require deliberate human sweep.
+                if step >= 4 && step < 1200 {
+                    self.realMoveAccumDist += step
+                    self.realMoveEvents += 1
+                    self.lastObservedRealPoint = actual
+                    if self.realMoveAccumDist > 240 && self.realMoveEvents >= 2 {
+                        shouldStop = true
+                    }
+                }
+            } else {
+                // Establish baseline on first real move after automation warp (never compare to stale warp point).
+                self.lastObservedRealPoint = actual
+                self.realMoveWindowStart = now
+                self.realMoveAccumDist = 0
+                self.realMoveEvents = 0
+            }
             self.lock.unlock()
 
-            guard active, let exp = expected, elapsed > 0.15, elapsed < 5.0 else { return }
-            if let actual = CGEvent(source: nil)?.location {
-                let dist = hypot(actual.x - exp.x, actual.y - exp.y)
-                if dist > 160 {
-                    self.triggerEmergencyStop(reason: "User moved mouse away (human takeover)")
-                }
+            if shouldStop {
+                self.triggerEmergencyStop(reason: "User moved mouse away (human takeover)")
             }
         }
     }
@@ -43,16 +74,23 @@ final class SafetyGuard {
     func setHudVisible(_ visible: Bool) {
         lock.lock()
         hudVisible = visible
-        if !visible {
-            lastSyntheticCursor = nil
+        lastObservedRealPoint = nil
+        realMoveAccumDist = 0
+        realMoveEvents = 0
+        if visible {
+            // Brief grace window when HUD activates so cursor resting in host app never false-triggers.
+            syntheticSuppressUntil = max(syntheticSuppressUntil, Date().addingTimeInterval(0.35))
         }
         lock.unlock()
     }
 
-    func markSyntheticCursor(_ point: CGPoint) {
+    func markSyntheticCursor(_ point: CGPoint, suppressDuration: TimeInterval = 0.45) {
+        _ = point
         lock.lock()
-        lastSyntheticCursor = point
-        lastSyntheticTime = Date()
+        syntheticSuppressUntil = max(syntheticSuppressUntil, Date().addingTimeInterval(suppressDuration))
+        lastObservedRealPoint = nil
+        realMoveAccumDist = 0
+        realMoveEvents = 0
         lock.unlock()
     }
 
@@ -82,6 +120,10 @@ final class SafetyGuard {
     func reset() {
         lock.lock()
         emergencyStopped = false
+        lastObservedRealPoint = nil
+        realMoveAccumDist = 0
+        realMoveEvents = 0
+        syntheticSuppressUntil = Date().addingTimeInterval(0.35)
         lock.unlock()
     }
 
