@@ -255,4 +255,11 @@ struct HealthDTO: Encodable {
 struct SimpleOKDTO: Encodable {
     let ok: Bool
     let detail: String?
+    let delivery: String?
+
+    init(ok: Bool, detail: String? = nil, delivery: String? = nil) {
+        self.ok = ok
+        self.detail = detail
+        self.delivery = delivery
+    }
 }

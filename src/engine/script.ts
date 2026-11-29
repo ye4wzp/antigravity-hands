@@ -110,7 +110,7 @@ export class HandsScriptRunner {
 
     this.telemetry.setActive(true, "hands_script starting");
 
-    const guardOp = async (label: string) => {
+    const guardOp = async (label: string, allowMouseYield = true) => {
       if (this.telemetry.isEmergencyStopRequested()) {
         throw new HandsError({
           code: "emergency_stop",
@@ -140,9 +140,17 @@ export class HandsScriptRunner {
             bounds: this.activeHudBounds,
             status: `Script #${ops}: ${label} · Esc to stop`,
             state: label.startsWith("wait") ? "waiting" : "working",
+            allow_mouse_yield: allowMouseYield,
           })
           .catch(() => undefined);
       }
+    };
+
+    const allowMouseYieldFor = async (opts?: { prefer_background?: boolean; app?: string; window_id?: number; ref?: string }) => {
+      if (opts?.prefer_background === false) return true;
+      const hasTarget = Boolean(opts?.ref || opts?.app || opts?.window_id !== undefined || activeApp || activeWindowId !== undefined);
+      if (!hasTarget) return true;
+      return !(await this.engine.supportsBackgroundPidInput());
     };
 
     const normalizeClickArg = (
@@ -164,7 +172,7 @@ export class HandsScriptRunner {
 
     const handsApi = {
       windows: async (app?: string): Promise<WindowInfo[]> => {
-        await guardOp(`windows(${app ?? ""})`);
+        await guardOp(`windows(${app ?? ""})`, false);
         const res = await this.driver.call<ListWindowsResult>("list_windows", {
           app,
           include_minimized: true,
@@ -178,7 +186,7 @@ export class HandsScriptRunner {
         const params = typeof target === "string" ? { app: target, launch: true } : target;
         this.engine.assertCanMutate("focus");
         this.engine.assertAppAllowedWithRuntime(params.app);
-        await guardOp(`focus(${params.app ?? params.window_id ?? ""})`);
+        await guardOp(`focus(${params.app ?? params.window_id ?? ""})`, true);
         const res = await this.driver.call<FocusAppResult>("focus_app", {
           app: params.app,
           pid: params.pid,
@@ -204,7 +212,7 @@ export class HandsScriptRunner {
       ) => {
         const params =
           typeof target === "string" ? { app: target } : (target ?? {});
-        await guardOp(`observe(${params.app ?? ""})`);
+        await guardOp(`observe(${params.app ?? ""})`, false);
         const res = await this.engine.observe(params);
         if (res.window_bounds) this.activeHudBounds = res.window_bounds;
         if (res.app) activeApp = res.app;
@@ -291,7 +299,7 @@ export class HandsScriptRunner {
       ) => {
         const params =
           typeof target === "string" ? { app: target } : (target ?? {});
-        await guardOp(`screenshot(${params.app ?? ""})`);
+        await guardOp(`screenshot(${params.app ?? ""})`, false);
         const { shot, snapshot_id } = await this.engine.takeScreenshot(params);
         lastScreenshot = shot;
         return {
@@ -306,7 +314,10 @@ export class HandsScriptRunner {
         const p = normalizeClickArg(target);
         if (!p.ref && !p.app && activeApp) p.app = activeApp;
         if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
-        await guardOp(`click(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
+        await guardOp(
+          `click(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`,
+          await allowMouseYieldFor(p as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
+        );
         return this.engine.clickTarget(p);
       },
 
@@ -314,7 +325,10 @@ export class HandsScriptRunner {
         const p = normalizeClickArg(target, { click_count: 2 });
         if (!p.ref && !p.app && activeApp) p.app = activeApp;
         if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
-        await guardOp(`doubleClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
+        await guardOp(
+          `doubleClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`,
+          await allowMouseYieldFor(p as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
+        );
         return this.engine.clickTarget(p);
       },
 
@@ -322,7 +336,10 @@ export class HandsScriptRunner {
         const p = normalizeClickArg(target, { button: "right" });
         if (!p.ref && !p.app && activeApp) p.app = activeApp;
         if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
-        await guardOp(`rightClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`);
+        await guardOp(
+          `rightClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`,
+          await allowMouseYieldFor(p as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
+        );
         return this.engine.clickTarget(p);
       },
 
@@ -338,26 +355,46 @@ export class HandsScriptRunner {
         if (!extra.ref && extra.window_id === undefined && activeWindowId !== undefined) {
           extra.window_id = activeWindowId;
         }
-        await guardOp(`type(${text.length} chars)`);
+        await guardOp(
+          `type(${text.length} chars)`,
+          await allowMouseYieldFor(extra as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
+        );
         return this.engine.typeText({ text, ...extra });
       },
 
       key: async (
         keyOrChord: string | string[],
-        opts?: { app?: string; window_id?: number; modifiers?: string[]; repeat?: number; delay_ms?: number }
+        opts?: {
+          app?: string;
+          window_id?: number;
+          modifiers?: string[];
+          repeat?: number;
+          delay_ms?: number;
+          prefer_background?: boolean;
+        }
       ) => {
         const isChord = Array.isArray(keyOrChord);
         const desc = isChord ? keyOrChord.join("+") : keyOrChord;
         const rep = opts?.repeat ?? 1;
-        await guardOp(`key(${desc}${rep > 1 ? ` x${rep}` : ""})`);
+        const resolvedApp = opts?.app ?? activeApp;
+        const resolvedWin = opts?.window_id ?? activeWindowId;
+        await guardOp(
+          `key(${desc}${rep > 1 ? ` x${rep}` : ""})`,
+          await allowMouseYieldFor({
+            prefer_background: opts?.prefer_background,
+            app: resolvedApp,
+            window_id: resolvedWin,
+          })
+        );
         return this.engine.pressKeyOrChord({
-          app: opts?.app ?? activeApp,
-          window_id: opts?.window_id ?? activeWindowId,
+          app: resolvedApp,
+          window_id: resolvedWin,
           key: isChord ? undefined : keyOrChord,
           keys: isChord ? keyOrChord : undefined,
           modifiers: opts?.modifiers,
           repeat: opts?.repeat,
           delay_ms: opts?.delay_ms,
+          prefer_background: opts?.prefer_background,
         });
       },
 
@@ -365,19 +402,36 @@ export class HandsScriptRunner {
         x: number,
         y: number,
         deltaY = -120,
-        opts?: { app?: string; window_id?: number; delta_x?: number; repeat?: number; delay_ms?: number }
+        opts?: {
+          app?: string;
+          window_id?: number;
+          delta_x?: number;
+          repeat?: number;
+          delay_ms?: number;
+          prefer_background?: boolean;
+        }
       ) => {
         const rep = opts?.repeat ?? 1;
-        await guardOp(`scroll(${deltaY}${rep > 1 ? ` x${rep}` : ""})`);
+        const resolvedApp = opts?.app ?? activeApp;
+        const resolvedWin = opts?.window_id ?? activeWindowId;
+        await guardOp(
+          `scroll(${deltaY}${rep > 1 ? ` x${rep}` : ""})`,
+          await allowMouseYieldFor({
+            prefer_background: opts?.prefer_background,
+            app: resolvedApp,
+            window_id: resolvedWin,
+          })
+        );
         return this.engine.scrollTarget({
-          app: opts?.app ?? activeApp,
-          window_id: opts?.window_id ?? activeWindowId,
+          app: resolvedApp,
+          window_id: resolvedWin,
           x,
           y,
           delta_x: opts?.delta_x ?? 0,
           delta_y: deltaY,
           repeat: rep,
           delay_ms: opts?.delay_ms ?? 35,
+          prefer_background: opts?.prefer_background,
         });
       },
 
@@ -386,23 +440,34 @@ export class HandsScriptRunner {
         y1: number,
         x2: number,
         y2: number,
-        durationMs = 250
+        durationMs = 250,
+        opts?: { app?: string; window_id?: number; prefer_background?: boolean }
       ) => {
-        await guardOp("drag");
+        const resolvedApp = opts?.app ?? activeApp;
+        const resolvedWin = opts?.window_id ?? activeWindowId;
+        await guardOp(
+          "drag",
+          await allowMouseYieldFor({
+            prefer_background: opts?.prefer_background,
+            app: resolvedApp,
+            window_id: resolvedWin,
+          })
+        );
         return this.engine.dragTarget({
-          app: activeApp,
-          window_id: activeWindowId,
+          app: resolvedApp,
+          window_id: resolvedWin,
           x1,
           y1,
           x2,
           y2,
           duration_ms: durationMs,
+          prefer_background: opts?.prefer_background,
         });
       },
 
       wait: async (ms: number) => {
         const clamped = Math.min(30_000, Math.max(0, ms));
-        await guardOp(`wait(${clamped}ms)`);
+        await guardOp(`wait(${clamped}ms)`, false);
         await sleep(clamped);
       },
 
@@ -415,7 +480,7 @@ export class HandsScriptRunner {
         timeout_ms?: number;
         poll_ms?: number;
       }) => {
-        await guardOp(`waitFor(${opts.ocr_text ?? opts.label ?? opts.role ?? "UI"})`);
+        await guardOp(`waitFor(${opts.ocr_text ?? opts.label ?? opts.role ?? "UI"})`, false);
         return this.engine.waitFor(opts);
       },
     };

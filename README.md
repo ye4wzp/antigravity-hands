@@ -25,7 +25,7 @@
 
 **`antigravity-hands`** is an open-source, native **Computer Use plugin, MCP server, and Antigravity Desktop App Sidecar** built specifically for **Google Antigravity** (`agy` CLI, **Antigravity Desktop App**, and **Antigravity IDE**).
 
-Instead of slow, cursor-hijacking screenshot loops, it combines **batched accessibility-tree control**, a **Codex `cua_repl`-inspired persistent JS sandbox (`hands_script`)**, **in-memory `ScreenCaptureKit` + offline CJK/English OCR**, **Set-of-Marks numbered grounding**, **lossless CJK clipboard input**, **screenshot-invisible HUD glow**, **one-click Emergency Stop**, and **zero-compile `npx` installation**.
+Instead of slow, cursor-hijacking screenshot loops, it combines **true zero-focus macOS background event delivery (`CGEventPostToPid` + window routing + `AXPress`)**, **batched accessibility-tree control**, a **Codex `cua_repl`-inspired persistent JS sandbox (`hands_script`)**, **in-memory `ScreenCaptureKit` + offline CJK/English OCR**, **Set-of-Marks numbered grounding**, **lossless CJK input**, **screenshot-invisible HUD glow**, **one-click Emergency Stop**, and **zero-compile `npx` installation**.
 
 ## One-Command Install
 
@@ -40,32 +40,34 @@ npx -y antigravity-hands doctor
 
 ---
 
-## Real-World Benchmarks (Apple Silicon · macOS 15.8 · `v0.7.4`)
+## Real-World Benchmarks (Apple Silicon · macOS 15.8 · `v0.8.0`)
 
-| Real-World Task | Typical Screenshot MCP | Antigravity Hands (`v0.7.4`) |
+| Real-World Task | Typical Screenshot MCP | Antigravity Hands (`v0.8.0`) |
 | :--- | :--- | :--- |
+| **Zero-Focus Background Control** (TextEdit + Calculator + Chrome in 1 script) | Steals focus & hijacks mouse on every click | **`2.03s` (12 ops)** across 3 background apps · **`0` focus steals · `0 px` cursor move** (Chrome DOM click + `480px` div scroll + Chinese input + TextEdit + Calculator) |
 | **GPU-Scaled Live Preview** (`960px` JPEG, 120 frames) | CLI temp PNGs (`~1–3s`/frame), leaks RAM | **`70 ms` median** (`65–75 ms`, **39× faster**) · **`~102 MB` flat RSS** (**-93% RAM** vs `1.49 GB`) |
 | **Idle Driver Footprint** (MCP + Sidecar standby) | Continuous polling / heavy daemon | **`0.0% CPU` · `21 MB` RSS** via on-demand Esc/mouse monitors (down from `7.8% CPU / 408–955 MB`) |
 | **Chrome Web DOM Batched AX Observe** (89 live nodes) | Drops to `ax=0` or `3–4s` Vision OCR | **`87 ms` median** (`80–121 ms`) via `AXEnhancedUserInterface` DOM wakeup |
-| **Frontmost Focus Safety Guard** (`focus_mismatch`) | Blindly types URLs / `Enter` into chat box | **`0.2 ms` check**; verifies target is frontmost and aborts cleanly if another app is active |
+| **Frontmost Focus Safety Guard** (`focus_mismatch`) | Blindly types URLs / `Enter` into chat box | **`0.2 ms` check** on foreground fallback; aborts cleanly if another app is active |
 | **Calculator `128 × 64 = 8192`** (8 presses + verify + SoM) | 8–10 LLM turns, hijacks cursor | **`2.86s`** in **1 script** · **100% background `AXPress`** (`11–31ms`/press, `0 px` cursor move) |
 | **macOS Notes AX Observe (200 nodes) + Cold-Launch CJK** | Fails on localized OS names / IME garble | **`552 ms`** batched AX (**5.4× faster** than serial AX) · **`4.47s`** full script + 78 SoM marks |
 | **Cloudflare + Dynadot Multi-Site DNS &amp; SSL Migration** | Fragile SPA clicks &amp; focus race failures | **`80 / 80` actions OK (100%)**, `0` false `emergency_stop`, **`11.33s`** total local driver time |
 
-<sub>*Methodology: Measured live on Apple Silicon macOS 15.8.2 · Node v24.12 against `macos-swift v0.7.4` (tool execution time excluding LLM think time). Live preview benchmarks measured 120 sequential GPU-downscaled `ScreenCaptureKit` + `ImageIO` JPEG frames on an active Chrome window (`100.6 → 102.5 MB` plateau across frames 40–120 vs `1,495 MB` / `2,741 ms` in `v0.7.1`). Idle CPU/RAM measured via `ps` after detaching on-demand monitors (`0.0% CPU / 21.1 MB` vs `7.8% CPU / 408–955 MB` in `v0.7.3`).*</sub>
+<sub>*Methodology: Measured live on Apple Silicon macOS 15.8.2 · Node v24.12 against `macos-swift v0.8.0` (tool execution time excluding LLM think time). Zero-focus background test ran a single 12-op `hands_script` simultaneously controlling TextEdit (`ASCII+CJK+🚀`), Calculator (`42`), and Google Chrome (DOM button click, `480px` div scroll, `453px` `PageDown`, Chinese input `后台中文测试888`) while `Antigravity` stayed frontmost (`dx=0, dy=0`). Live preview measured 120 sequential GPU-downscaled `ScreenCaptureKit` + `ImageIO` JPEG frames (`100.6 → 102.5 MB` flat vs `1,495 MB` / `2,741 ms` in `v0.7.1`).*</sub>
 
 ---
 
 ## Why Antigravity Hands?
 
-| Capability | Typical Screenshot MCP | Antigravity Hands (`v0.7.4`) |
+| Capability | Typical Screenshot MCP | Antigravity Hands (`v0.8.0`) |
 | :--- | :--- | :--- |
+| **Zero-Focus Background Mode** | Hijacks foreground window & hardware mouse | **3-Tier macOS Background Delivery**: `AXPress`/`AXSetValue` → window-routed `CGEventPostToPid` (works on **Chrome + Cocoa/SwiftUI**, `0 px` cursor move, `0` focus steals, `mouse_yield` disabled during BG steps) → foreground fallback (`prefer_background: false`) |
 | **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`, spatial `findBelow`/`findNear`) + native `repeat` bursting |
 | **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (batched AX + `AXEnhancedUserInterface` Chrome DOM wakeup + smart OCR noise stripping) + **Set-of-Marks** badges |
 | **Live Preview &amp; Capture** | Slow CLI temp PNGs (1.5MB+) | **70 ms GPU `ScreenCaptureKit` + `ImageIO`** · **3-tier adaptive SSE Live Console (`0.8s / 2s / 5s`)** · `0.0%` idle CPU · `<0.2ms` blank-frame guard |
-| **Focus Safety &amp; Browsers** | Hijacks screen; types into wrong app | **Background AX/UIA first**; browser-smart real clicks/inputs; **`0.2ms` frontmost focus guard (`focus_mismatch`)**; bilingual app matching (`Notes` ↔ `备忘录`) |
-| **Chinese / CJK / IME** | Garbled keys or `Cmd+T` modifier bleed | **Clean `privateState` `CGEventSource`** (zero modifier bleed) + **`changeCount`-guarded lossless clipboard** backup &amp; restore |
-| **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, on-demand **`Esc` &amp; mouse-takeover stop**, `<1ms` `SIGUSR1` Stop hook |
+| **Focus Safety &amp; Browsers** | Hijacks screen; types into wrong app | **Zero-focus background default** on macOS; **`0.2ms` frontmost focus guard (`focus_mismatch`)** on foreground ops; bilingual app matching (`Notes` ↔ `备忘录`) |
+| **Chinese / CJK / IME** | Garbled keys or `Cmd+T` modifier bleed | **Background Unicode `postToPid`** (zero clipboard touch!) + **`privateState` `CGEventSource`** (zero modifier bleed) + **`changeCount`-guarded lossless clipboard** fallback |
+| **Human-in-the-Loop UX** | Blind cursor movement | **Screenshot-invisible window glow HUD + click pulse**, on-demand **`Esc` &amp; foreground mouse-takeover stop**, `<1ms` `SIGUSR1` Stop hook |
 | **Antigravity.app Native** | Manual JSON wiring | Full **Antigravity Plugin + Aux Pane Sidecar (`Hands Live Console`)** with live streaming, per-window `Watch`, 12-frame scrubber &amp; Safety Cockpit |
 
 ---
@@ -96,11 +98,12 @@ npx -y antigravity-hands sidecar --port 48120
 Drive complex multi-step workflows in **one `hands_script` call** — every op remains guarded by frontmost focus verification, password-field refusal, destructive-action gating, HUD glow, and `Esc` emergency stop:
 
 ```js
-await hands.focus("Notes");                                   // bilingual cold-launch → 备忘录 + frontmost verify
-const obs = await hands.observe("备忘录");                     // batched AX IPC (5.4× faster)
-await hands.key(["cmd", "n"]);
-await hands.type("Daily Launch Checklist\n1. Verify Live Console\n2. Ship v0.7.4");
-return await hands.screenshot({ app: "备忘录", annotate: true });
+// Zero-focus background automation on macOS — you keep working in the foreground!
+const obs = await hands.observe("Google Chrome");              // silent AX + OCR observe
+await hands.click(obs.find("Continue"));                       // window-routed BG click (0px cursor move)
+await hands.type("后台中文查询", obs.find("Search"));          // Unicode postToPid (no clipboard touch!)
+await hands.scroll(600, 420, -240, { repeat: 2 });             // smooth BG scroll
+return await hands.screenshot({ app: "Google Chrome", annotate: true });
 ```
 
 ### Grant macOS System Permissions
@@ -166,7 +169,7 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # Builds TypeScript core + signed macOS Swift driver
-npm test                   # Runs 27 unit, sandbox, sidecar & MCP protocol tests
+npm test                   # Runs 30 unit, sandbox, sidecar & MCP protocol tests
 node dist/cli.js install
 node dist/cli.js doctor
 ```

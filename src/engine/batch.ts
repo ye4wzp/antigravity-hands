@@ -5,6 +5,7 @@ import {
   type BatchResult,
   type BatchStep,
   type BatchStepReport,
+  type DriverHealth,
   type FocusAppResult,
   type FocusState,
   type IDriverClient,
@@ -42,6 +43,18 @@ function isWebBrowserApp(appName?: string): boolean {
   return /\b(chrome|chromium|safari|edge|arc|firefox|brave|dia|opera|vivaldi|atlas|comet)\b|浏览器/i.test(
     appName
   );
+}
+
+/**
+ * Checks whether a string contains Unicode astral code points (> U+FFFF, e.g. emoji surrogate pairs).
+ * Chromium's macOS renderer accepts all BMP characters (ASCII + Chinese/CJK + symbols) via
+ * background CGEventPostToPid Unicode events, but drops astral surrogate pairs unless pasted.
+ */
+function hasAstralUnicode(text: string): boolean {
+  for (const ch of text) {
+    if ((ch.codePointAt(0) ?? 0) > 0xffff) return true;
+  }
+  return false;
 }
 
 export function formatWindowsCompact(res: ListWindowsResult): string {
@@ -127,12 +140,36 @@ export function formatScreenshotMetaCompact(
 }
 
 export class HandsEngine {
+  private bgPidInputSupported: boolean | null = null;
+
   constructor(
     private readonly driver: IDriverClient,
     private readonly snapshots: SnapshotStore,
     private readonly safety: SafetyPolicyEngine,
     private readonly telemetry: TelemetryStore = new TelemetryStore()
   ) {}
+
+  public setDriverCapabilities(capabilities: string[]): void {
+    this.bgPidInputSupported = capabilities.includes("background_pid_input");
+  }
+
+  public async supportsBackgroundPidInput(): Promise<boolean> {
+    if (this.bgPidInputSupported !== null) return this.bgPidInputSupported;
+    const h = await this.driver.call<DriverHealth>("health").catch(() => null);
+    this.bgPidInputSupported = Boolean(
+      Array.isArray(h?.capabilities) && h.capabilities.includes("background_pid_input")
+    );
+    return this.bgPidInputSupported;
+  }
+
+  private async canUseBackgroundPid(
+    preferBackground: boolean,
+    target: { app?: string; pid?: number; window_id?: number }
+  ): Promise<boolean> {
+    if (!preferBackground) return false;
+    if (!target.app && !target.pid && !target.window_id) return false;
+    return this.supportsBackgroundPidInput();
+  }
 
   private assertNotStopped(): void {
     if (this.telemetry.isEmergencyStopRequested()) {
@@ -469,6 +506,7 @@ export class HandsEngine {
     ref?: string;
     snapshot_id?: string;
     app?: string;
+    pid?: number;
     window_id?: number;
     label?: string;
     role?: string;
@@ -481,15 +519,50 @@ export class HandsEngine {
     prefer_background?: boolean;
     allow_destructive?: boolean;
     restore_cursor?: boolean;
-  }): Promise<{ method: string; x?: number; y?: number; ref?: string; matched_text?: string }> {
+  }): Promise<{
+    method: string;
+    delivery?: string;
+    x?: number;
+    y?: number;
+    ref?: string;
+    matched_text?: string;
+  }> {
     this.assertCanMutate("click");
     const start = Date.now();
     const button = params.button ?? "left";
     const clickCount = params.click_count ?? 1;
     const preferBg = params.prefer_background ?? true;
 
+    const tryBackgroundClick = async (
+      pt: { x: number; y: number },
+      target: { app?: string; pid?: number; window_id?: number }
+    ): Promise<string | null> => {
+      if (!(await this.canUseBackgroundPid(preferBg, target))) return null;
+      try {
+        const res = await this.driver.call<{ ok?: boolean; delivery?: string }>("click", {
+          x: pt.x,
+          y: pt.y,
+          button,
+          click_count: clickCount,
+          background: true,
+          pid: target.pid || undefined,
+          app: target.app,
+          window_id: target.window_id,
+        });
+        return res?.delivery ?? "background_pid";
+      } catch (err) {
+        if (
+          err instanceof HandsError &&
+          (err.code === "emergency_stop" || err.code === "permission_denied")
+        ) {
+          throw err;
+        }
+        return null;
+      }
+    };
+
     if (params.ocr_text) {
-      this.safety.assertAppAllowed(params.app);
+      this.assertAppAllowedWithRuntime(params.app);
       const ocr = await this.driver.call<OcrResult>("ocr", {
         app: params.app,
         window_id: params.window_id,
@@ -508,10 +581,32 @@ export class HandsEngine {
       this.safety.assertTextTargetAllowed(hit.text, {
         allowDestructive: params.allow_destructive,
       });
-      await this.ensureTargetFocused({
-        app: params.app,
-        window_id: params.window_id,
-      });
+      const ocrTarget = {
+        app: ocr.app ?? params.app,
+        pid: params.pid,
+        window_id: ocr.window_id ?? params.window_id,
+      };
+      const bgDelivery = await tryBackgroundClick(hit.center, ocrTarget);
+      if (bgDelivery) {
+        this.telemetry.recordEvent({
+          tool: clickCount === 2 ? "hands_double_click" : "hands_click",
+          mode: "background",
+          app: ocrTarget.app,
+          window_id: ocrTarget.window_id,
+          summary: `BG PID OCR "${hit.text.slice(0, 48)}" @(${Math.round(hit.center.x)},${Math.round(hit.center.y)})`,
+          duration_ms: Date.now() - start,
+          ok: true,
+          click_point: { x: hit.center.x, y: hit.center.y },
+        });
+        return {
+          method: "background_ocr_click",
+          delivery: bgDelivery,
+          x: hit.center.x,
+          y: hit.center.y,
+          matched_text: hit.text,
+        };
+      }
+      await this.ensureTargetFocused(ocrTarget);
       await this.driver.call("click", {
         x: hit.center.x,
         y: hit.center.y,
@@ -522,8 +617,8 @@ export class HandsEngine {
       this.telemetry.recordEvent({
         tool: clickCount === 2 ? "hands_double_click" : "hands_click",
         mode: "foreground",
-        app: params.app,
-        window_id: params.window_id,
+        app: ocrTarget.app,
+        window_id: ocrTarget.window_id,
         summary: `ocr "${hit.text.slice(0, 48)}" @(${Math.round(hit.center.x)},${Math.round(hit.center.y)})`,
         duration_ms: Date.now() - start,
         ok: true,
@@ -531,6 +626,7 @@ export class HandsEngine {
       });
       return {
         method: "ocr_click",
+        delivery: "foreground",
         x: hit.center.x,
         y: hit.center.y,
         matched_text: hit.text,
@@ -565,7 +661,7 @@ export class HandsEngine {
     }
 
     if (resolvedNode && resolvedSnap) {
-      this.safety.assertAppAllowed(resolvedSnap.app);
+      this.assertAppAllowedWithRuntime(resolvedSnap.app);
       this.safety.assertElementAllowed(resolvedNode, {
         allowDestructive: params.allow_destructive,
       });
@@ -598,7 +694,11 @@ export class HandsEngine {
             duration_ms: Date.now() - start,
             ok: true,
           });
-          return { method: "background_ax_press", ref: resolvedNode.ref };
+          return {
+            method: "background_ax_press",
+            delivery: "background_ax",
+            ref: resolvedNode.ref,
+          };
         } catch (err) {
           if (err instanceof HandsError && err.code === "emergency_stop") {
             throw err;
@@ -607,11 +707,36 @@ export class HandsEngine {
       }
 
       const pt = centerOf(resolvedNode.bounds);
-      await this.ensureTargetFocused({
+      const snapTarget = {
         pid: resolvedSnap.pid || undefined,
         app: resolvedSnap.app,
         window_id: resolvedSnap.window_id,
-      });
+      };
+      const bgDelivery = await tryBackgroundClick(pt, snapTarget);
+      if (bgDelivery) {
+        const bgMethod =
+          resolvedNode.role === "OCRText" ? "background_som_click" : "background_pid_click";
+        this.telemetry.recordEvent({
+          tool: clickCount === 2 ? "hands_double_click" : "hands_click",
+          mode: "background",
+          app: resolvedSnap.app,
+          window_title: resolvedSnap.window_title,
+          window_id: resolvedSnap.window_id,
+          summary: `BG PID Click ${resolvedNode.ref} (${resolvedNode.label || resolvedNode.role}) @(${pt.x},${pt.y})`,
+          duration_ms: Date.now() - start,
+          ok: true,
+          click_point: pt,
+        });
+        return {
+          method: bgMethod,
+          delivery: bgDelivery,
+          x: pt.x,
+          y: pt.y,
+          ref: resolvedNode.ref,
+        };
+      }
+
+      await this.ensureTargetFocused(snapTarget);
       await this.driver.call("click", {
         x: pt.x,
         y: pt.y,
@@ -633,6 +758,7 @@ export class HandsEngine {
       });
       return {
         method,
+        delivery: "foreground",
         x: pt.x,
         y: pt.y,
         ref: resolvedNode.ref,
@@ -648,10 +774,32 @@ export class HandsEngine {
     }
 
     this.assertAppAllowedWithRuntime(params.app);
-    await this.ensureTargetFocused({
+    const coordTarget = {
       app: params.app,
+      pid: params.pid,
       window_id: params.window_id,
-    });
+    };
+    const bgDelivery = await tryBackgroundClick({ x: params.x, y: params.y }, coordTarget);
+    if (bgDelivery) {
+      this.telemetry.recordEvent({
+        tool: clickCount === 2 ? "hands_double_click" : "hands_click",
+        mode: "background",
+        app: params.app,
+        window_id: params.window_id,
+        summary: `BG PID Click @(${params.x},${params.y})`,
+        duration_ms: Date.now() - start,
+        ok: true,
+        click_point: { x: params.x, y: params.y },
+      });
+      return {
+        method: "background_pid_click",
+        delivery: bgDelivery,
+        x: params.x,
+        y: params.y,
+      };
+    }
+
+    await this.ensureTargetFocused(coordTarget);
     await this.driver.call("click", {
       x: params.x,
       y: params.y,
@@ -663,12 +811,13 @@ export class HandsEngine {
       tool: clickCount === 2 ? "hands_double_click" : "hands_click",
       mode: "foreground",
       app: params.app,
+      window_id: params.window_id,
       summary: `click @(${params.x},${params.y})`,
       duration_ms: Date.now() - start,
       ok: true,
       click_point: { x: params.x, y: params.y },
     });
-    return { method: "synthetic_click", x: params.x, y: params.y };
+    return { method: "synthetic_click", delivery: "foreground", x: params.x, y: params.y };
   }
 
   public async typeText(params: {
@@ -676,13 +825,14 @@ export class HandsEngine {
     ref?: string;
     snapshot_id?: string;
     app?: string;
+    pid?: number;
     window_id?: number;
     label?: string;
     role?: string;
     clear_first?: boolean;
     method?: "auto" | "clipboard" | "keystrokes";
     prefer_background?: boolean;
-  }): Promise<{ method: string; length: number; ref?: string }> {
+  }): Promise<{ method: string; delivery?: string; length: number; ref?: string }> {
     this.assertCanMutate("type_text");
     const start = Date.now();
     const preferBg = params.prefer_background ?? true;
@@ -713,8 +863,12 @@ export class HandsEngine {
       }
     }
 
+    const targetApp = resolvedSnap?.app ?? params.app;
+    const targetPid = (resolvedSnap?.pid || undefined) ?? params.pid;
+    const targetWindowId = resolvedSnap?.window_id ?? params.window_id;
+
     if (resolvedNode && resolvedSnap) {
-      this.safety.assertAppAllowed(resolvedSnap.app);
+      this.assertAppAllowedWithRuntime(resolvedSnap.app);
       this.safety.assertElementAllowed(resolvedNode, { isWrite: true });
 
       const supportsSetValue =
@@ -746,6 +900,7 @@ export class HandsEngine {
           });
           return {
             method: "background_ax_set_value",
+            delivery: "background_ax",
             length: params.text.length,
             ref: resolvedNode.ref,
           };
@@ -755,21 +910,85 @@ export class HandsEngine {
           }
         }
       }
-
-      const pt = centerOf(resolvedNode.bounds);
-      await this.ensureTargetFocused({
-        pid: resolvedSnap.pid || undefined,
-        app: resolvedSnap.app,
-        window_id: resolvedSnap.window_id,
-      });
-      await this.driver.call("click", { x: pt.x, y: pt.y, button: "left", click_count: 1 });
-      await sleep(60);
     } else {
       this.assertAppAllowedWithRuntime(params.app);
-      await this.ensureTargetFocused({
-        app: params.app,
-        window_id: params.window_id,
-      });
+    }
+
+    // Tier 2: Background Zero-Focus Unicode Typing via CGEventPostToPid.
+    // Skip only when explicit clipboard paste was requested or when sending astral emoji
+    // (e.g. surrogate pairs) to Chromium where lossless clipboard paste is required.
+    const browserAstralFallback =
+      isWebBrowserApp(targetApp) && hasAstralUnicode(params.text);
+    const canBgType =
+      params.method !== "clipboard" &&
+      !browserAstralFallback &&
+      (await this.canUseBackgroundPid(preferBg, {
+        app: targetApp,
+        pid: targetPid,
+        window_id: targetWindowId,
+      }));
+
+    if (canBgType) {
+      try {
+        if (resolvedNode) {
+          const pt = centerOf(resolvedNode.bounds);
+          await this.driver.call("click", {
+            x: pt.x,
+            y: pt.y,
+            button: "left",
+            click_count: 1,
+            background: true,
+            pid: targetPid,
+            app: targetApp,
+            window_id: targetWindowId,
+          });
+          await sleep(60);
+        }
+        const res = await this.driver.call<{ ok?: boolean; delivery?: string }>("type_text", {
+          text: params.text,
+          method: params.method ?? "auto",
+          clear_first: params.clear_first ?? false,
+          background: true,
+          pid: targetPid,
+          app: targetApp,
+          window_id: targetWindowId,
+        });
+        this.telemetry.recordEvent({
+          tool: "hands_type_text",
+          mode: "background",
+          app: targetApp,
+          window_title: resolvedSnap?.window_title,
+          window_id: targetWindowId,
+          summary: `BG PID Type (${params.text.length} chars)`,
+          duration_ms: Date.now() - start,
+          ok: true,
+        });
+        return {
+          method: "background_pid_type",
+          delivery: res?.delivery ?? "background_pid",
+          length: params.text.length,
+          ref: resolvedNode?.ref,
+        };
+      } catch (err) {
+        if (
+          err instanceof HandsError &&
+          (err.code === "emergency_stop" || err.code === "permission_denied")
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    // Tier 3: Foreground fallback with strict focus_mismatch guard + lossless clipboard
+    await this.ensureTargetFocused({
+      pid: targetPid,
+      app: targetApp,
+      window_id: targetWindowId,
+    });
+    if (resolvedNode) {
+      const pt = centerOf(resolvedNode.bounds);
+      await this.driver.call("click", { x: pt.x, y: pt.y, button: "left", click_count: 1 });
+      await sleep(60);
     }
 
     await this.driver.call("type_text", {
@@ -781,7 +1000,8 @@ export class HandsEngine {
     this.telemetry.recordEvent({
       tool: "hands_type_text",
       mode: "foreground",
-      app: resolvedSnap?.app ?? params.app,
+      app: targetApp,
+      window_id: targetWindowId,
       summary: `Typed ${params.text.length} chars (${params.method ?? "auto"})`,
       duration_ms: Date.now() - start,
       ok: true,
@@ -789,6 +1009,7 @@ export class HandsEngine {
 
     return {
       method: params.method ?? "auto",
+      delivery: "foreground",
       length: params.text.length,
       ref: resolvedNode?.ref,
     };
@@ -796,58 +1017,95 @@ export class HandsEngine {
 
   public async pressKeyOrChord(params: {
     app?: string;
+    pid?: number;
     window_id?: number;
     key?: string;
     keys?: string[];
     modifiers?: string[];
     repeat?: number;
     delay_ms?: number;
+    prefer_background?: boolean;
   }): Promise<unknown> {
     this.assertCanMutate("key");
     if (params.app) this.assertAppAllowedWithRuntime(params.app);
-    await this.ensureTargetFocused({ app: params.app, window_id: params.window_id });
     const start = Date.now();
     const repeat = params.repeat ?? 1;
     const delay_ms = params.delay_ms ?? 35;
-    if (params.keys && params.keys.length > 0) {
-      const res =
-        params.keys.length === 1
-          ? await this.driver.call("press_key", {
+    const preferBg = params.prefer_background ?? true;
+    const target = { app: params.app, pid: params.pid, window_id: params.window_id };
+    const useBg = await this.canUseBackgroundPid(preferBg, target);
+
+    const runDriverKey = async (bg: boolean) => {
+      const bgParams = bg
+        ? { background: true, app: target.app, pid: target.pid, window_id: target.window_id }
+        : {};
+      if (params.keys && params.keys.length > 0) {
+        return params.keys.length === 1
+          ? this.driver.call("press_key", {
               key: params.keys[0],
               modifiers: params.modifiers ?? [],
               repeat,
               delay_ms,
+              ...bgParams,
             })
-          : await this.driver.call("hotkey", { keys: params.keys, repeat, delay_ms });
-      this.telemetry.recordEvent({
-        tool: "hands_key",
-        mode: "foreground",
-        app: params.app,
-        window_id: params.window_id,
-        summary: `${params.keys.join("+")}${repeat > 1 ? ` ×${repeat}` : ""}`,
-        duration_ms: Date.now() - start,
-        ok: true,
+          : this.driver.call("hotkey", {
+              keys: params.keys,
+              repeat,
+              delay_ms,
+              ...bgParams,
+            });
+      }
+      if (!params.key) {
+        throw new HandsError({
+          code: "internal_error",
+          message: "Provide either `key` (single key) or `keys` (shortcut chord).",
+        });
+      }
+      return this.driver.call("press_key", {
+        key: params.key,
+        modifiers: params.modifiers ?? [],
+        repeat,
+        delay_ms,
+        ...bgParams,
       });
-      return res;
+    };
+
+    const keyLabel =
+      params.keys && params.keys.length > 0 ? params.keys.join("+") : (params.key ?? "");
+
+    if (useBg) {
+      try {
+        const res = await runDriverKey(true);
+        this.telemetry.recordEvent({
+          tool: "hands_key",
+          mode: "background",
+          app: params.app,
+          window_id: params.window_id,
+          summary: `BG PID Key ${keyLabel}${repeat > 1 ? ` ×${repeat}` : ""}`,
+          duration_ms: Date.now() - start,
+          ok: true,
+        });
+        return res;
+      } catch (err) {
+        if (
+          err instanceof HandsError &&
+          (err.code === "emergency_stop" ||
+            err.code === "permission_denied" ||
+            err.code === "internal_error")
+        ) {
+          throw err;
+        }
+      }
     }
-    if (!params.key) {
-      throw new HandsError({
-        code: "internal_error",
-        message: "Provide either `key` (single key) or `keys` (shortcut chord).",
-      });
-    }
-    const res = await this.driver.call("press_key", {
-      key: params.key,
-      modifiers: params.modifiers ?? [],
-      repeat,
-      delay_ms,
-    });
+
+    await this.ensureTargetFocused(target);
+    const res = await runDriverKey(false);
     this.telemetry.recordEvent({
       tool: "hands_key",
       mode: "foreground",
       app: params.app,
       window_id: params.window_id,
-      summary: `${params.key}${repeat > 1 ? ` ×${repeat}` : ""}`,
+      summary: `${keyLabel}${repeat > 1 ? ` ×${repeat}` : ""}`,
       duration_ms: Date.now() - start,
       ok: true,
     });
@@ -856,6 +1114,7 @@ export class HandsEngine {
 
   public async scrollTarget(params: {
     app?: string;
+    pid?: number;
     window_id?: number;
     x: number;
     y: number;
@@ -863,13 +1122,51 @@ export class HandsEngine {
     delta_y?: number;
     repeat?: number;
     delay_ms?: number;
+    prefer_background?: boolean;
   }): Promise<unknown> {
     this.assertCanMutate("scroll");
     if (params.app) this.assertAppAllowedWithRuntime(params.app);
-    await this.ensureTargetFocused({ app: params.app, window_id: params.window_id });
     const start = Date.now();
     const repeat = params.repeat ?? 1;
     const delta_y = params.delta_y ?? -120;
+    const preferBg = params.prefer_background ?? true;
+    const target = { app: params.app, pid: params.pid, window_id: params.window_id };
+
+    if (await this.canUseBackgroundPid(preferBg, target)) {
+      try {
+        const res = await this.driver.call("scroll", {
+          x: params.x,
+          y: params.y,
+          delta_x: params.delta_x ?? 0,
+          delta_y,
+          repeat,
+          delay_ms: params.delay_ms ?? 35,
+          background: true,
+          app: target.app,
+          pid: target.pid,
+          window_id: target.window_id,
+        });
+        this.telemetry.recordEvent({
+          tool: "hands_scroll",
+          mode: "background",
+          app: params.app,
+          window_id: params.window_id,
+          summary: `BG PID Scroll (${params.delta_x ?? 0},${delta_y})${repeat > 1 ? ` ×${repeat}` : ""}`,
+          duration_ms: Date.now() - start,
+          ok: true,
+        });
+        return res;
+      } catch (err) {
+        if (
+          err instanceof HandsError &&
+          (err.code === "emergency_stop" || err.code === "permission_denied")
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    await this.ensureTargetFocused(target);
     const res = await this.driver.call("scroll", {
       x: params.x,
       y: params.y,
@@ -892,17 +1189,55 @@ export class HandsEngine {
 
   public async dragTarget(params: {
     app?: string;
+    pid?: number;
     window_id?: number;
     x1: number;
     y1: number;
     x2: number;
     y2: number;
     duration_ms?: number;
+    prefer_background?: boolean;
   }): Promise<unknown> {
     this.assertCanMutate("drag");
     if (params.app) this.assertAppAllowedWithRuntime(params.app);
-    await this.ensureTargetFocused({ app: params.app, window_id: params.window_id });
     const start = Date.now();
+    const preferBg = params.prefer_background ?? true;
+    const target = { app: params.app, pid: params.pid, window_id: params.window_id };
+
+    if (await this.canUseBackgroundPid(preferBg, target)) {
+      try {
+        const res = await this.driver.call("drag", {
+          x1: params.x1,
+          y1: params.y1,
+          x2: params.x2,
+          y2: params.y2,
+          duration_ms: params.duration_ms ?? 250,
+          background: true,
+          app: target.app,
+          pid: target.pid,
+          window_id: target.window_id,
+        });
+        this.telemetry.recordEvent({
+          tool: "hands_drag",
+          mode: "background",
+          app: params.app,
+          window_id: params.window_id,
+          summary: `BG PID Drag (${Math.round(params.x1)},${Math.round(params.y1)})→(${Math.round(params.x2)},${Math.round(params.y2)})`,
+          duration_ms: Date.now() - start,
+          ok: true,
+        });
+        return res;
+      } catch (err) {
+        if (
+          err instanceof HandsError &&
+          (err.code === "emergency_stop" || err.code === "permission_denied")
+        ) {
+          throw err;
+        }
+      }
+    }
+
+    await this.ensureTargetFocused(target);
     const res = await this.driver.call("drag", {
       x1: params.x1,
       y1: params.y1,
@@ -1030,11 +1365,17 @@ export class HandsEngine {
         );
 
         if (showHud) {
+          const stepAllowsMouseYield = await this.stepRequiresForegroundPointer(
+            step,
+            activeApp,
+            activeWindowId
+          );
           await this.driver
             .call("hud_show", {
               bounds: activeHudBounds,
               status: `Step ${i + 1}/${params.steps.length}: ${this.describeStep(step)} · Esc to stop`,
               state: step.action === "wait" || step.action === "wait_for" ? "waiting" : "working",
+              allow_mouse_yield: stepAllowsMouseYield,
             })
             .catch(() => undefined);
         }
@@ -1173,6 +1514,37 @@ export class HandsEngine {
     }
   }
 
+  private async stepRequiresForegroundPointer(
+    step: BatchStep,
+    activeApp?: string,
+    activeWindowId?: number
+  ): Promise<boolean> {
+    if (
+      step.action === "observe" ||
+      step.action === "ax_snapshot" ||
+      step.action === "ocr" ||
+      step.action === "wait" ||
+      step.action === "wait_for"
+    ) {
+      return false;
+    }
+    if (step.action === "focus_app") return true;
+    const preferBg =
+      "prefer_background" in step && step.prefer_background !== undefined
+        ? step.prefer_background
+        : true;
+    if (!preferBg) return true;
+    const hasTarget = Boolean(
+      ("app" in step && step.app) ||
+        ("window_id" in step && step.window_id !== undefined) ||
+        ("ref" in step && step.ref) ||
+        activeApp ||
+        activeWindowId !== undefined
+    );
+    if (!hasTarget) return true;
+    return !(await this.supportsBackgroundPidInput());
+  }
+
   private async executeStep(
     step: BatchStep,
     fallbackSnapshotId?: string,
@@ -1227,24 +1599,29 @@ export class HandsEngine {
       case "key":
         return this.pressKeyOrChord({
           app: step.app ?? fallbackApp,
+          pid: step.pid,
           window_id: step.window_id ?? fallbackWindowId,
           key: step.key,
           keys: step.keys,
           modifiers: step.modifiers,
           repeat: step.repeat,
           delay_ms: step.delay_ms,
+          prefer_background: step.prefer_background,
         });
       case "hotkey":
         return this.pressKeyOrChord({
           app: step.app ?? fallbackApp,
+          pid: step.pid,
           window_id: step.window_id ?? fallbackWindowId,
           keys: step.keys,
           repeat: step.repeat ?? 1,
           delay_ms: step.delay_ms ?? 40,
+          prefer_background: step.prefer_background,
         });
       case "scroll":
         return this.scrollTarget({
           app: step.app ?? fallbackApp,
+          pid: step.pid,
           window_id: step.window_id ?? fallbackWindowId,
           x: step.x,
           y: step.y,
@@ -1252,16 +1629,19 @@ export class HandsEngine {
           delta_y: step.delta_y ?? -120,
           repeat: step.repeat ?? 1,
           delay_ms: step.delay_ms ?? 35,
+          prefer_background: step.prefer_background,
         });
       case "drag":
         return this.dragTarget({
           app: step.app ?? fallbackApp,
+          pid: step.pid,
           window_id: step.window_id ?? fallbackWindowId,
           x1: step.x1,
           y1: step.y1,
           x2: step.x2,
           y2: step.y2,
           duration_ms: step.duration_ms ?? 250,
+          prefer_background: step.prefer_background,
         });
       case "wait":
         await sleep(Math.min(30_000, Math.max(0, step.ms)));

@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-let DRIVER_VERSION = "0.7.4"
+let DRIVER_VERSION = "0.8.0"
 let outputQueue = DispatchQueue(label: "com.antigravity.hands.stdout")
 let jsonEncoder: JSONEncoder = {
     let enc = JSONEncoder()
@@ -77,6 +77,8 @@ func handleRequest(_ req: DriverRequest) {
                 capabilities: [
                     "ax_tree",
                     "background_ax",
+                    "background_pid_input",
+                    "background_window_input",
                     "window_screenshot",
                     "som_annotate",
                     "vision_ocr",
@@ -154,12 +156,19 @@ func handleRequest(_ req: DriverRequest) {
             guard let x = p["x"]?.doubleValue, let y = p["y"]?.doubleValue else {
                 throw DriverError.internalError("click requires x and y")
             }
+            let bgTarget = try InputEngine.resolveBackgroundTarget(
+                background: p["background"]?.boolValue ?? false,
+                pid: p["pid"]?.intValue,
+                app: p["app"]?.stringValue,
+                windowId: p["window_id"]?.intValue
+            )
             let res = try InputEngine.click(
                 x: x,
                 y: y,
                 button: p["button"]?.stringValue ?? "left",
                 clickCount: p["click_count"]?.intValue ?? 1,
-                restoreCursor: p["restore_cursor"]?.boolValue ?? false
+                restoreCursor: p["restore_cursor"]?.boolValue ?? false,
+                backgroundTarget: bgTarget
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
@@ -175,9 +184,16 @@ func handleRequest(_ req: DriverRequest) {
                   let x2 = p["x2"]?.doubleValue, let y2 = p["y2"]?.doubleValue else {
                 throw DriverError.internalError("drag requires x1, y1, x2, y2")
             }
+            let bgTarget = try InputEngine.resolveBackgroundTarget(
+                background: p["background"]?.boolValue ?? false,
+                pid: p["pid"]?.intValue,
+                app: p["app"]?.stringValue,
+                windowId: p["window_id"]?.intValue
+            )
             let res = try InputEngine.drag(
                 x1: x1, y1: y1, x2: x2, y2: y2,
-                durationMs: p["duration_ms"]?.intValue ?? 250
+                durationMs: p["duration_ms"]?.intValue ?? 250,
+                backgroundTarget: bgTarget
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
@@ -185,22 +201,36 @@ func handleRequest(_ req: DriverRequest) {
             guard let x = p["x"]?.doubleValue, let y = p["y"]?.doubleValue else {
                 throw DriverError.internalError("scroll requires x and y")
             }
+            let bgTarget = try InputEngine.resolveBackgroundTarget(
+                background: p["background"]?.boolValue ?? false,
+                pid: p["pid"]?.intValue,
+                app: p["app"]?.stringValue,
+                windowId: p["window_id"]?.intValue
+            )
             let res = try InputEngine.scroll(
                 x: x,
                 y: y,
                 deltaX: p["delta_x"]?.intValue ?? 0,
                 deltaY: p["delta_y"]?.intValue ?? -120,
                 repeatCount: p["repeat"]?.intValue ?? 1,
-                delayMs: p["delay_ms"]?.intValue ?? 35
+                delayMs: p["delay_ms"]?.intValue ?? 35,
+                backgroundTarget: bgTarget
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
         case "type_text":
             let text = p["text"]?.stringValue ?? ""
+            let bgTarget = try InputEngine.resolveBackgroundTarget(
+                background: p["background"]?.boolValue ?? false,
+                pid: p["pid"]?.intValue,
+                app: p["app"]?.stringValue,
+                windowId: p["window_id"]?.intValue
+            )
             let res = try InputEngine.typeText(
                 text: text,
                 method: p["method"]?.stringValue ?? "auto",
-                clearFirst: p["clear_first"]?.boolValue ?? false
+                clearFirst: p["clear_first"]?.boolValue ?? false,
+                backgroundTarget: bgTarget
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
@@ -208,20 +238,34 @@ func handleRequest(_ req: DriverRequest) {
             guard let key = p["key"]?.stringValue else {
                 throw DriverError.internalError("press_key requires key")
             }
+            let bgTarget = try InputEngine.resolveBackgroundTarget(
+                background: p["background"]?.boolValue ?? false,
+                pid: p["pid"]?.intValue,
+                app: p["app"]?.stringValue,
+                windowId: p["window_id"]?.intValue
+            )
             let res = try InputEngine.pressKey(
                 key: key,
                 modifiers: p["modifiers"]?.stringArrayValue ?? [],
                 repeatCount: p["repeat"]?.intValue ?? 1,
-                delayMs: p["delay_ms"]?.intValue ?? 35
+                delayMs: p["delay_ms"]?.intValue ?? 35,
+                backgroundTarget: bgTarget
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
         case "hotkey":
             let keys = p["keys"]?.stringArrayValue ?? []
+            let bgTarget = try InputEngine.resolveBackgroundTarget(
+                background: p["background"]?.boolValue ?? false,
+                pid: p["pid"]?.intValue,
+                app: p["app"]?.stringValue,
+                windowId: p["window_id"]?.intValue
+            )
             let res = try InputEngine.hotkey(
                 keys: keys,
                 repeatCount: p["repeat"]?.intValue ?? 1,
-                delayMs: p["delay_ms"]?.intValue ?? 40
+                delayMs: p["delay_ms"]?.intValue ?? 40,
+                backgroundTarget: bgTarget
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
@@ -250,8 +294,14 @@ func handleRequest(_ req: DriverRequest) {
             let bounds = parseRect(p["bounds"])
             let status = p["status"]?.stringValue ?? "Working..."
             let state = p["state"]?.stringValue ?? "working"
+            let allowMouseYield = p["allow_mouse_yield"]?.boolValue ?? true
             DispatchQueue.main.sync {
-                HudOverlayController.shared.show(bounds: bounds, status: status, state: state)
+                HudOverlayController.shared.show(
+                    bounds: bounds,
+                    status: status,
+                    state: state,
+                    allowMouseYield: allowMouseYield
+                )
             }
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: SimpleOKDTO(ok: true, detail: "HUD shown")))
 

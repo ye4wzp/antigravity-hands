@@ -10,6 +10,7 @@ final class SafetyGuard {
     private let lock = NSLock()
     private var emergencyStopped = false
     private var hudVisible = false
+    private var allowMouseYield = true
     private var syntheticSuppressUntil: Date = .distantPast
     private var lastObservedRealPoint: CGPoint?
     private var realMoveWindowStart: Date = .distantPast
@@ -20,10 +21,12 @@ final class SafetyGuard {
 
     private init() {}
 
-    /// Installs global Esc & human-takeover mouse monitors ONLY while automation HUD is active.
-    /// Keeping global `.mouseMoved` monitors uninstalled while idle avoids 120Hz WindowServer IPC
-    /// wakeups and prevents idle driver CPU/RAM drift (0.0% idle CPU on Sidecar & MCP drivers).
-    private func installMonitorsOnMainThreadLocked() {
+    /// Installs global Esc & (when foreground input is active) human-takeover mouse monitors
+    /// ONLY while automation HUD is active.
+    /// During pure background zero-focus delivery (`allowMouseYield == false`), the Esc stop
+    /// monitor stays active while the mouse monitor is uninstalled so the user can freely move
+    /// their mouse and work in foreground apps without false emergency stops.
+    private func installMonitorsOnMainThreadLocked(installMouseMonitor: Bool) {
         if keyMonitor == nil {
             keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 if event.keyCode == 53 { // Escape key
@@ -32,12 +35,20 @@ final class SafetyGuard {
             }
         }
 
+        if !installMouseMonitor {
+            if let mm = mouseMonitor {
+                NSEvent.removeMonitor(mm)
+                mouseMonitor = nil
+            }
+            return
+        }
+
         if mouseMonitor == nil {
             mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .mouseMoved) { [weak self] event in
                 guard let self = self else { return }
                 // Fast check before touching CGEvent / allocating anything
                 self.lock.lock()
-                let active = self.hudVisible
+                let active = self.hudVisible && self.allowMouseYield
                 self.lock.unlock()
                 if !active { return }
 
@@ -95,9 +106,10 @@ final class SafetyGuard {
         }
     }
 
-    func setHudVisible(_ visible: Bool) {
+    func setHudVisible(_ visible: Bool, allowMouseYield: Bool = true) {
         lock.lock()
         hudVisible = visible
+        self.allowMouseYield = allowMouseYield
         lastObservedRealPoint = nil
         realMoveAccumDist = 0
         realMoveEvents = 0
@@ -109,7 +121,7 @@ final class SafetyGuard {
 
         let syncMonitors = {
             if visible {
-                self.installMonitorsOnMainThreadLocked()
+                self.installMonitorsOnMainThreadLocked(installMouseMonitor: allowMouseYield)
             } else {
                 self.removeMonitorsOnMainThreadLocked()
             }
@@ -288,9 +300,9 @@ final class HudOverlayController {
         return NSScreen.main ?? NSScreen.screens.first
     }
 
-    func show(bounds: RectDTO?, status: String, state: String) {
+    func show(bounds: RectDTO?, status: String, state: String, allowMouseYield: Bool = true) {
         hideWorkItem?.cancel()
-        SafetyGuard.shared.setHudVisible(true)
+        SafetyGuard.shared.setHudVisible(true, allowMouseYield: allowMouseYield)
 
         let primaryH = primaryScreenHeight()
         let pillScreen = screenFor(cgBounds: bounds, primaryH: primaryH)

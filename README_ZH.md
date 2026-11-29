@@ -37,49 +37,51 @@ npx -y antigravity-hands doctor
 
 ---
 
-## 实机性能基准（Apple Silicon · macOS 15.8 · `v0.7.4`）
+## 实机性能基准（Apple Silicon · macOS 15.8 · `v0.8.0`）
 
-| 实机任务 | 传统截图类 MCP | Antigravity Hands（`v0.7.4`） |
+| 实机任务 | 传统截图类 MCP | Antigravity Hands（`v0.8.0`） |
 | :--- | :--- | :--- |
+| **后台无抢焦多应用操控**（文本编辑 + 计算器 + Chrome 同脚本） | 每一步都切前台、抢鼠标、打断你干活 | **`2.03 秒`（12 步）** 同时操作 3 个后台窗口 · **`0` 次抢焦 · 鼠标 `0 px` 移动**（Chrome 按钮点击 + `480px` 精确滚动 + 中文输入 + 文本编辑 + 计算器） |
 | **GPU 实时预览流**（`960px` JPEG · 连续 120 帧） | 命令行落盘 PNG（1–3 秒/帧），内存泄漏 | **`70 ms` 中位数**（65–75ms，**提速 39×**）· **`~102 MB` 稳态内存**（较 `1.49 GB` **降 93%**） |
 | **驱动空载占用**（MCP + Sidecar 待机） | 常驻高耗电轮询 | **`0.0% CPU` · `21 MB` 内存**（按需挂载 Esc/鼠标监听，较 `7.8% CPU / 408–955 MB` 归零） |
 | **Chrome 网页 DOM 批量 AX 观测**（89 节点） | 偶发 `ax=0` 掉回 3–4 秒慢速 OCR | **`87 ms` 中位数**（80–121ms，`AXEnhancedUserInterface` 主动唤醒 DOM 树） |
-| **前台防误敲守卫**（`focus_mismatch`） | 没切前台直接把网址/回车敲进聊天框 | **`0.2 ms` 极速核验**；未切到目标窗口立即中止，杜绝误敲 Antigravity 输入框 |
+| **前台防误敲守卫**（`focus_mismatch`） | 没切前台直接把网址/回车敲进聊天框 | **`0.2 ms` 极速核验**；显式前台回退未切到目标窗口时立即中止 |
 | **系统计算器 `128 × 64 = 8192`**（8 键 + 验算 + SoM） | 8–10 轮对话，全程抢占鼠标 | **`2.86 秒`** 单脚本一次完成 · **100% 后台 `AXPress`**（11–31ms/键，鼠标纹丝不动） |
 | **macOS 备忘录 200 节点观测 + 冷启动中文写入** | 中文系统找不到应用 / 输入法乱码 | **`552 ms`** 批量 AX（**提速 5.4×**）· **`4.47 秒`** 全程单脚本 + 78 编号标注 |
 | **Cloudflare + Dynadot 跨站 DNS/SSL 实战** | React 按钮空点 / 误触急停 | **`80 / 80` 全部成功（100%）**，`0` 次误触发急停，驱动总执行仅 **`11.33 秒`** |
 
-<sub>*实测口径：Apple Silicon macOS 15.8.2 · Node v24.12 实机测得 `macos-swift v0.7.4` 驱动耗时（不含大模型思考时间）。120 帧实时预览在 Chrome 活跃窗口连续测得 `100.6 → 102.5 MB` 走平（`v0.7.1` 为 `1,495 MB` / `2,741 ms`）；空载 CPU/内存为按需卸载监听后 `ps` 实测（`0.0% CPU / 21.1 MB` vs `v0.7.3` 的 `7.8% CPU / 408–955 MB`）。*</sub>
+<sub>*实测口径：Apple Silicon macOS 15.8.2 · Node v24.12 实机测得 `macos-swift v0.8.0` 驱动耗时（不含大模型思考时间）。后台无抢焦测试在同一条 12 步 `hands_script` 内并行操控后台「文本编辑」（中英+Emoji 🚀）、后台「计算器」（`42`）和后台 Google Chrome（DOM 按钮点击、`480px` div 滚动、`453px` PageDown、中文输入 `后台中文测试888`），全程前台保持 `Antigravity` 不变、物理鼠标偏移 `(0, 0)`。*</sub>
 
 ---
 
-## 核心特性（`v0.7.4`）
+## 核心特性（`v0.8.0`）
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands v0.7.4 动态演示：70ms GPU 实时预览 Sidecar、87ms Chrome AX 唤醒、78 编号标注、计算器 100% 后台 AXPress、窗口 Watch 与实测基准对比" width="92%" />
+  <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands 实时演示：70ms GPU 实时预览 Sidecar、87ms Chrome AX 唤醒、78 编号标注、后台无抢焦操控与实测基准对比" width="92%" />
 </p>
 
+- **真正后台无抢焦事件投递（macOS `v0.8.0` 默认开启）**：三层分层路由——原生应用优先 `AXPress`/`AXSetValue`，Chrome / Electron / OCR / 坐标操作直接走**窗口定向 `CGEventPostToPid`** + 独立 `privateState` 事件源（点击、双击、右键、平滑滚轮、拖拽、中文/ASCII 键入与快捷键全部直投目标进程），**前台不抢焦、物理鼠标纹丝不动（`0 px`）、不碰你的剪贴板**；后台步骤自动关闭 `mouse_yield`（你在前台自由晃鼠标办公不会误触发急停，同时保留 `Esc` 一键急停）；需要强制前台时传 `prefer_background: false` 即可无缝切换并受 `focus_mismatch` 守卫保护。
 - **Antigravity.app 原生实时预览驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开零依赖控制台——后台 GPU 静默抓帧（~70ms/帧，动作后 180ms 立即补刷，三级自适应 `0.8s / 2.2s / 5s` 节流，像素去重双缓冲无闪烁）、**`● Live: ON / PAUSED`** 开关、Windows 列表一键 **`Watch`** 后台盯着任意窗口、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）** 与 **一键可视化急停**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
 - **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、跨 realm 正则匹配与空间检索（`findBelow`/`findNear`/`isNearBottom`）、FIFO 串行队列与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
 - **三层混合感知 + 浏览器 DOM 唤醒（专治 Chrome / 微信 / WPS / 飞书 / Electron）**：
   1. 优先通过批量 Mach IPC + `AXEnhancedUserInterface` 读取无障碍树（`@e1..@eN`，后台可读、不截屏）；
   2. 节点稀疏时自动触发**原生离线中英文 OCR** + 图标噪点清洗与按钮短词加权，合并为可点击的 `@m1..@mN`；
-  3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，看号点击零坐标换算；浏览器操作自动绕过静默 `AXPress`/`AXSetValue`，保证 React/Vue 网页稳触发。
-- **前台防误敲守卫 & 零串味无损输入**：
-  - 所有坐标点击、打字、快捷键、滚轮、拖拽自动核验前台窗口（`0.2ms` 快速通路），未切到目标窗口直接报 `focus_mismatch` 中止，**杜绝把网址/回车误敲进 Antigravity 输入框**；
-  - 独立 `privateState` 合成键盘事件源彻底清零修饰键残留（根治 `Cmd+A` 后打 `t` 变 `Cmd+T`），无损剪贴板带 `changeCount` 防护与 200ms 渲染消费窗口，彻底告别中文输入法乱码与连续填表串味；
-  - 按需挂载的 `Esc` / 鼠标接管监听实现 **`0.0%` 空闲 CPU**，被控窗口亮起**截屏不可见的蓝色呼吸光晕 + 点击涟漪**，默认拦截密码框、密码管理器与高危按钮。
+  3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，看号点击零坐标换算。
+- **零串味无损输入 & 企业级安全护栏**：
+  - 后台模式用 `Unicode postToPid` 直接送达中英文（零剪贴板干扰）；显式前台/浏览器 Emoji 自动回退 **`changeCount` 防护无损剪贴板**（保存→粘贴→原样恢复），独立 `privateState` 事件源彻底清零修饰键残留；
+  - 前台回退模式自带 `0.2ms` `focus_mismatch` 校验，杜绝把网址/回车误敲进 Antigravity 输入框；按需挂载监听实现 **`0.0%` 空闲 CPU**，默认拦截密码框、密码管理器与高危按钮。
 
 ---
 
 ## `hands_script` 代码示例
 
 ```js
-await hands.focus("Notes");                                       // 英文名直接冷启动中文「备忘录」并核验前台
-const obs = await hands.observe("备忘录");                         // 批量 AX 观测（提速 5.4×）
-await hands.key(["cmd", "n"]);
-await hands.type("v0.7.4 实时预览验收\n1. 70ms GPU 实时推流\n2. 0.0% 空闲 CPU 与防误敲校验");
-return await hands.screenshot({ app: "备忘录", annotate: true });  // 实时同步 78 编号叠图到 Live Console
+// macOS 后台无抢焦工作流 —— 你继续在前台写代码或聊天，Agent 自己在后台操作 Chrome！
+const obs = await hands.observe("Google Chrome");                    // 后台静默 AX + OCR 观测
+await hands.click(obs.find("添加记录"));                              // 窗口定向后台点击（鼠标 0px 移动）
+await hands.type("后台零抢焦测试", obs.find("名称"));                 // Unicode 直投进程（不碰剪贴板）
+await hands.scroll(600, 420, -240, { repeat: 2 });                   // 后台平滑滚动
+return await hands.screenshot({ app: "Google Chrome", annotate: true });
 ```
 
 ### 开启 macOS 系统权限
@@ -114,7 +116,7 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # 编译 TypeScript 核心 + 签名 macOS Swift 原生驱动
-npm test                   # 运行 27 项单元测试、沙盒、Sidecar 与 MCP 协议测试
+npm test                   # 运行 30 项单元测试、沙盒、Sidecar 与 MCP 协议测试
 node dist/cli.js install
 node dist/cli.js doctor
 ```

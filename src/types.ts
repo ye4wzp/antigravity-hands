@@ -248,6 +248,7 @@ export type BatchStep =
       ref?: string;
       snapshot_id?: string;
       app?: string;
+      pid?: number;
       window_id?: number;
       label?: string;
       role?: string;
@@ -265,6 +266,7 @@ export type BatchStep =
       ref?: string;
       snapshot_id?: string;
       app?: string;
+      pid?: number;
       window_id?: number;
       label?: string;
       role?: string;
@@ -275,24 +277,29 @@ export type BatchStep =
   | {
       action: "press_key" | "key";
       app?: string;
+      pid?: number;
       window_id?: number;
       key?: string;
       keys?: string[];
       modifiers?: string[];
       repeat?: number;
       delay_ms?: number;
+      prefer_background?: boolean;
     }
   | {
       action: "hotkey";
       app?: string;
+      pid?: number;
       window_id?: number;
       keys: string[];
       repeat?: number;
       delay_ms?: number;
+      prefer_background?: boolean;
     }
   | {
       action: "scroll";
       app?: string;
+      pid?: number;
       window_id?: number;
       x: number;
       y: number;
@@ -300,16 +307,19 @@ export type BatchStep =
       delta_y?: number;
       repeat?: number;
       delay_ms?: number;
+      prefer_background?: boolean;
     }
   | {
       action: "drag";
       app?: string;
+      pid?: number;
       window_id?: number;
       x1: number;
       y1: number;
       x2: number;
       y2: number;
       duration_ms?: number;
+      prefer_background?: boolean;
     }
   | {
       action: "wait";

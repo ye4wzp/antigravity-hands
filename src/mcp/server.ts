@@ -22,7 +22,7 @@ import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.7.4";
+export const SERVER_VERSION = "0.8.0";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {
@@ -123,7 +123,7 @@ const TOOL_DEFINITIONS: ToolDef[] = [
   {
     name: "hands_click",
     description:
-      "Click, double-click (click_count=2), or right-click (button='right') by @ref (@e1/@m1), semantic (app+label/role), direct ocr_text, or logical (x,y). Uses background AXPress first when possible.",
+      "Click, double-click (click_count=2), or right-click (button='right') by @ref (@e1/@m1), semantic (app+label/role), direct ocr_text, or logical (x,y). On macOS, defaults to zero-focus background delivery (AXPress or window-routed CGEventPostToPid with 0px cursor warp); set prefer_background=false to force foreground click.",
     inputSchema: {
       type: "object",
       properties: {
@@ -139,7 +139,7 @@ const TOOL_DEFINITIONS: ToolDef[] = [
         y: { type: "number" },
         button: { type: "string", enum: ["left", "right"], description: "Mouse button (default 'left')." },
         click_count: { type: "number", description: "1=click (default), 2=double-click." },
-        prefer_background: { type: "boolean", description: "Try background AXPress first (default true)." },
+        prefer_background: { type: "boolean", description: "Use zero-focus background delivery (AXPress / window-routed CGEventPostToPid) first without stealing focus or moving the cursor (default true)." },
         allow_destructive: {
           type: "boolean",
           description: "Set true ONLY after explicit user confirmation for Send/Delete/Pay actions.",
@@ -151,7 +151,7 @@ const TOOL_DEFINITIONS: ToolDef[] = [
   {
     name: "hands_type_text",
     description:
-      "Enter UTF-8 text with full Chinese/CJK/Emoji support (background AXSetValue or lossless clipboard save->paste->restore). Blocks password fields.",
+      "Enter UTF-8 text with full Chinese/CJK/Emoji support. On macOS, defaults to zero-focus background delivery (AXSetValue or Unicode CGEventPostToPid without touching clipboard or stealing focus); falls back to foreground lossless clipboard save->paste->restore when prefer_background=false or method='clipboard'. Blocks password fields.",
     inputSchema: {
       type: "object",
       required: ["text"],
@@ -165,30 +165,32 @@ const TOOL_DEFINITIONS: ToolDef[] = [
         role: { type: "string" },
         clear_first: { type: "boolean" },
         method: { type: "string", enum: ["auto", "clipboard", "keystrokes"] },
-        prefer_background: { type: "boolean" },
+        prefer_background: { type: "boolean", description: "Use zero-focus background delivery first (default true)." },
       },
     },
   },
   {
     name: "hands_key",
     description:
-      "Press a single key (key='pagedown', optional repeat=29, delay_ms=35) OR a keyboard shortcut chord (keys=['cmd', 's']). Optional app/window_id verifies target focus before pressing keys.",
+      "Press a single key (key='pagedown', optional repeat=29, delay_ms=35) OR a keyboard shortcut chord (keys=['cmd', 's']). When app/window_id is given on macOS, delivers directly to the target process in the background without stealing focus (prefer_background=true by default).",
     inputSchema: {
       type: "object",
       properties: {
-        app: { type: "string", description: "Optional target app to verify/focus before sending keys." },
+        app: { type: "string", description: "Target app (enables zero-focus background delivery on macOS, or focus verification in foreground mode)." },
         window_id: { type: "number" },
         key: { type: "string", description: "Key name: enter, tab, pagedown, pageup, escape, backspace, up, down, left, right, space..." },
         modifiers: { type: "array", items: { type: "string" }, description: "Modifiers: cmd, ctrl, alt, option, shift." },
         keys: { type: "array", items: { type: "string" }, description: "Shortcut chord, e.g. ['cmd', 'k']." },
         repeat: { type: "number", description: "Repeat count 1..100 (default 1)." },
         delay_ms: { type: "number", description: "Delay between repeats in ms (default 35)." },
+        prefer_background: { type: "boolean", description: "Deliver to target process without stealing focus when app/window_id is set (default true)." },
       },
     },
   },
   {
     name: "hands_scroll",
-    description: "Scroll vertically/horizontally at logical coordinates (x, y) with optional native repeat and target app focus check.",
+    description:
+      "Scroll vertically/horizontally at logical coordinates (x, y) with optional native repeat. When app/window_id is given on macOS, uses zero-focus background wheel delivery (0px cursor warp) by default.",
     inputSchema: {
       type: "object",
       required: ["x", "y"],
@@ -201,12 +203,14 @@ const TOOL_DEFINITIONS: ToolDef[] = [
         delta_y: { type: "number", description: "Negative scrolls down (default -120)." },
         repeat: { type: "number", description: "Repeat count 1..100 (default 1)." },
         delay_ms: { type: "number", description: "Delay between repeats in ms (default 35)." },
+        prefer_background: { type: "boolean", description: "Deliver scroll events in background without moving the cursor when app/window_id is set (default true)." },
       },
     },
   },
   {
     name: "hands_drag",
-    description: "Drag mouse from (x1, y1) to (x2, y2).",
+    description:
+      "Drag mouse from (x1, y1) to (x2, y2). When app/window_id is given on macOS, supports zero-focus background drag by default (set prefer_background=false for foreground drag).",
     inputSchema: {
       type: "object",
       required: ["x1", "y1", "x2", "y2"],
@@ -218,6 +222,7 @@ const TOOL_DEFINITIONS: ToolDef[] = [
         x2: { type: "number" },
         y2: { type: "number" },
         duration_ms: { type: "number" },
+        prefer_background: { type: "boolean", description: "Deliver drag in background without moving cursor when app/window_id is set (default true)." },
       },
     },
   },
@@ -376,6 +381,7 @@ export class HandsMcpServer {
             this.telemetry.setEmergencyStop(false, "Reset via hands_status");
           }
           const h = await this.driver.call<DriverHealth>("health");
+          this.engine.setDriverCapabilities(h.capabilities ?? []);
           this.telemetry.updateDriverInfo(h);
           const summary = [
             `driver: ${h.driver} v${h.version} (${h.os}/${h.arch} ${h.os_version})`,
@@ -541,6 +547,7 @@ export class HandsMcpServer {
             modifiers: args.modifiers as string[] | undefined,
             repeat: args.repeat as number | undefined,
             delay_ms: args.delay_ms as number | undefined,
+            prefer_background: args.prefer_background as boolean | undefined,
           });
           return this.textResult(JSON.stringify(res));
         }
@@ -555,6 +562,7 @@ export class HandsMcpServer {
             delta_y: args.delta_y as number | undefined,
             repeat: args.repeat as number | undefined,
             delay_ms: args.delay_ms as number | undefined,
+            prefer_background: args.prefer_background as boolean | undefined,
           });
           return this.textResult(JSON.stringify(res));
         }
@@ -568,6 +576,7 @@ export class HandsMcpServer {
             x2: Number(args.x2),
             y2: Number(args.y2),
             duration_ms: args.duration_ms as number | undefined,
+            prefer_background: args.prefer_background as boolean | undefined,
           });
           return this.textResult(JSON.stringify(res));
         }

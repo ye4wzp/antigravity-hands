@@ -477,4 +477,181 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("routes click, type, key, scroll, and drag via background zero-focus PID delivery when supported (zero focus_app calls)", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const bgCapableDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.8.0",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["ax_tree", "background_ax", "background_pid_input", "background_window_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "ax_snapshot") {
+          return {
+            app: "Google Chrome",
+            pid: 537,
+            window_id: 138,
+            window_title: "Dashboard",
+            window_bounds: { x: 100, y: 80, width: 1000, height: 700 },
+            nodes: [
+              {
+                ref: "@e1",
+                role: "AXButton",
+                label: "Continue",
+                value: null,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                bounds: { x: 200, y: 180, width: 100, height: 32 },
+                actions: ["AXPress"],
+                path: [0, 1],
+              },
+              {
+                ref: "@e2",
+                role: "AXTextField",
+                label: "Search",
+                value: "",
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                bounds: { x: 200, y: 240, width: 260, height: 32 },
+                actions: ["AXSetValue"],
+                path: [0, 2],
+              },
+            ],
+            truncated: false,
+          } as T;
+        }
+        if (method === "click" || method === "scroll" || method === "drag") {
+          return { ok: true, delivery: params?.background ? "background_window_pid" : "foreground" } as T;
+        }
+        if (method === "type_text" || method === "press_key" || method === "hotkey") {
+          return { ok: true, delivery: params?.background ? "background_pid" : "foreground" } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-bg-pid-"));
+    try {
+      const telemetry = new TelemetryStore({ dir: tmpDir, enabled: true });
+      const engine = new HandsEngine(bgCapableDriver, new SnapshotStore(), new SafetyPolicyEngine(), telemetry);
+
+      const batchRes = await engine.runBatch({
+        show_hud: true,
+        steps: [
+          { action: "ax_snapshot", app: "Google Chrome" },
+          { action: "click", ref: "@e1" },
+          { action: "type_text", ref: "@e2", text: "后台中文123" },
+          { action: "scroll", x: 500, y: 400, delta_y: -240, repeat: 2 },
+          { action: "key", key: "pagedown" },
+          { action: "drag", x1: 200, y1: 200, x2: 400, y2: 300 },
+        ],
+      });
+
+      assert.equal(batchRes.ok, true);
+      assert.equal(batchRes.completed_steps, 6);
+      assert.equal(
+        calls.some((c) => c.method === "focus_app"),
+        false,
+        "must NOT steal focus via focus_app during background zero-focus batch"
+      );
+
+      const clickCalls = calls.filter((c) => c.method === "click");
+      assert.ok(clickCalls.length >= 2);
+      assert.ok(clickCalls.every((c) => c.params?.background === true && c.params?.pid === 537));
+
+      const typeCall = calls.find((c) => c.method === "type_text");
+      assert.equal(typeCall?.params?.background, true);
+      assert.equal(typeCall?.params?.pid, 537);
+
+      const scrollCall = calls.find((c) => c.method === "scroll");
+      assert.equal(scrollCall?.params?.background, true);
+
+      const keyCall = calls.find((c) => c.method === "press_key");
+      assert.equal(keyCall?.params?.background, true);
+
+      const dragCall = calls.find((c) => c.method === "drag");
+      assert.equal(dragCall?.params?.background, true);
+
+      // HUD shows during background steps must disable mouse_yield so foreground work isn't interrupted
+      const hudShows = calls.filter((c) => c.method === "hud_show");
+      assert.ok(hudShows.length >= 6);
+      assert.ok(hudShows.every((h) => h.params?.allow_mouse_yield === false));
+
+      const stats = telemetry.readState().stats;
+      assert.equal(stats.background_ops, 5);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back to foreground with focus_mismatch guard when prefer_background=false or browser astral emoji", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const bgDriverStuckFocus: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.8.0",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["ax_tree", "background_ax", "background_pid_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "capture_focus_state") {
+          return { pid: 9999, app: "Antigravity" } as T;
+        }
+        if (method === "focus_app") {
+          return { ok: true, app: "Google Chrome", pid: 537, is_frontmost: false } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const engine = new HandsEngine(bgDriverStuckFocus, new SnapshotStore(), new SafetyPolicyEngine());
+
+    // Explicit prefer_background=false MUST enforce focus_mismatch guard
+    await assert.rejects(
+      () =>
+        engine.clickTarget({
+          app: "Google Chrome",
+          x: 400,
+          y: 300,
+          prefer_background: false,
+        }),
+      (err: unknown) => (err as { code?: string })?.code === "focus_mismatch"
+    );
+
+    // Astral emoji on web browser falls back to foreground lossless clipboard (protected by focus_mismatch)
+    await assert.rejects(
+      () =>
+        engine.typeText({
+          app: "Google Chrome",
+          text: "Ship 🚀",
+        }),
+      (err: unknown) => (err as { code?: string })?.code === "focus_mismatch"
+    );
+
+    assert.equal(
+      calls.some((c) => c.method === "click" || c.method === "type_text"),
+      false,
+      "foreground fallback must abort cleanly when focus_app cannot activate target"
+    );
+  });
 });

@@ -248,4 +248,67 @@ describe("HandsScriptRunner (Codex-style persistent JS sandbox)", () => {
     assert.equal(val.nearUploadLabel, "上传图片..");
     assert.equal(val.nearBottom, true);
   });
+
+  it("supports zero-focus background execution in hands_script without calling focus_app or triggering mouse_yield", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const bgDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.8.0",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["ax_tree", "background_ax", "background_pid_input", "background_window_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "ocr") {
+          return {
+            app: "Google Chrome",
+            window_id: 3592,
+            lines: [
+              {
+                text: "提交表单",
+                confidence: 0.99,
+                bounds: { x: 200, y: 200, width: 100, height: 32 },
+                center: { x: 250, y: 216 },
+              },
+            ],
+          } as T;
+        }
+        return { ok: true, delivery: params?.background ? "background_window_pid" : "foreground" } as T;
+      },
+      async close() {},
+    };
+
+    const safety = new SafetyPolicyEngine();
+    const engine = new HandsEngine(bgDriver, new SnapshotStore(), safety);
+    const runner = new HandsScriptRunner(bgDriver, engine, safety);
+
+    const res = await runner.run({
+      show_hud: true,
+      code: `
+        const obs = await hands.observe({ app: "Google Chrome", window_id: 3592, mode: "ocr" });
+        await hands.click({ app: "Google Chrome", window_id: 3592, x: 250, y: 216 });
+        await hands.type("后台零抢焦", { app: "Google Chrome", window_id: 3592 });
+        await hands.scroll(250, 320, -240);
+        await hands.key("pagedown");
+        return obs.lines;
+      `,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(calls.some((c) => c.method === "focus_app"), false);
+    assert.equal(calls.find((c) => c.method === "click")?.params?.background, true);
+    assert.equal(calls.find((c) => c.method === "type_text")?.params?.background, true);
+    assert.equal(calls.find((c) => c.method === "scroll")?.params?.background, true);
+    assert.equal(calls.find((c) => c.method === "press_key")?.params?.background, true);
+    const hudShows = calls.filter((c) => c.method === "hud_show");
+    assert.ok(hudShows.length >= 5);
+    assert.ok(hudShows.every((h) => h.params?.allow_mouse_yield === false));
+  });
 });
