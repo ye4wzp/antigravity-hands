@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-let DRIVER_VERSION = "0.8.0"
+let DRIVER_VERSION = "0.8.1"
 let outputQueue = DispatchQueue(label: "com.antigravity.hands.stdout")
 let jsonEncoder: JSONEncoder = {
     let enc = JSONEncoder()

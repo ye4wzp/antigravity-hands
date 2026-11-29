@@ -34,15 +34,34 @@ function centerOf(rect: Rect): { x: number; y: number } {
 }
 
 /**
- * Web browsers (Chrome/Safari/Arc/Edge/Firefox/Dia/Brave) frequently report AXPress
- * success on web-DOM nodes without triggering React/Vue/SPA JS click listeners.
- * Route browser clicks through real foreground pointer clicks so web UI interactions fire reliably.
+ * Chromium/Gecko web browsers frequently report AXPress/AXSetValue success on web-DOM
+ * nodes without triggering React/Vue/SPA JS listeners. Route their interactions via
+ * window-routed background CGEventPostToPid (or foreground clicks) instead of AX actions.
+ * Safari (WebKit) is excluded here for AXPress because WebKit executes AXPress reliably in
+ * background while dropping inactive CGEventPostToPid mouse events.
  */
 function isWebBrowserApp(appName?: string): boolean {
   if (!appName) return false;
   return /\b(chrome|chromium|safari|edge|arc|firefox|brave|dia|opera|vivaldi|atlas|comet)\b|浏览器/i.test(
     appName
   );
+}
+
+function isSafariApp(appName?: string): boolean {
+  if (!appName) return false;
+  return /\bsafari\b|safari浏览器/i.test(appName);
+}
+
+/**
+ * Empirically verified macOS apps whose UI toolkits (Qt QNSView / WebKit WKWebView) drop
+ * synthetic mouse/scroll/text CGEventPostToPid events when the window is inactive.
+ * They still enjoy Tier-1 background AXPress/AXSetValue on accessible controls, while
+ * coordinate/OCR clicks, scrolling, and typing route safely through foreground with
+ * `focus_mismatch` verification instead of silently dropping events.
+ */
+function dropsInactiveBackgroundPidEvents(appName?: string): boolean {
+  if (!appName) return false;
+  return isSafariApp(appName) || /\b(wps|wpsoffice|wechat|weixin|qq|dingtalk)\b|微信|钉钉/i.test(appName);
 }
 
 /**
@@ -162,12 +181,28 @@ export class HandsEngine {
     return this.bgPidInputSupported;
   }
 
+  public async willUseBackgroundPid(
+    preferBackground: boolean,
+    target: { app?: string; pid?: number; window_id?: number },
+    kind: "mouse" | "type" | "key" = "mouse"
+  ): Promise<boolean> {
+    return this.canUseBackgroundPid(preferBackground, target, kind);
+  }
+
   private async canUseBackgroundPid(
     preferBackground: boolean,
-    target: { app?: string; pid?: number; window_id?: number }
+    target: { app?: string; pid?: number; window_id?: number },
+    kind: "mouse" | "type" | "key" = "mouse"
   ): Promise<boolean> {
     if (!preferBackground) return false;
     if (!target.app && !target.pid && !target.window_id) return false;
+    if (dropsInactiveBackgroundPidEvents(target.app)) {
+      // Safari WebKit accepts background navigation keys (e.g. PageDown) cleanly,
+      // while mouse/scroll/typing on Safari & Qt apps (WPS/WeChat) require foreground or Tier-1 AX.
+      if (!(kind === "key" && isSafariApp(target.app))) {
+        return false;
+      }
+    }
     return this.supportsBackgroundPidInput();
   }
 
@@ -668,7 +703,7 @@ export class HandsEngine {
 
       const canBackgroundPress =
         preferBg &&
-        !isWebBrowserApp(resolvedSnap.app) &&
+        (!isWebBrowserApp(resolvedSnap.app) || isSafariApp(resolvedSnap.app)) &&
         button === "left" &&
         clickCount === 1 &&
         resolvedNode.path.length > 0 &&
@@ -922,11 +957,15 @@ export class HandsEngine {
     const canBgType =
       params.method !== "clipboard" &&
       !browserAstralFallback &&
-      (await this.canUseBackgroundPid(preferBg, {
-        app: targetApp,
-        pid: targetPid,
-        window_id: targetWindowId,
-      }));
+      (await this.canUseBackgroundPid(
+        preferBg,
+        {
+          app: targetApp,
+          pid: targetPid,
+          window_id: targetWindowId,
+        },
+        "type"
+      ));
 
     if (canBgType) {
       try {
@@ -1033,7 +1072,7 @@ export class HandsEngine {
     const delay_ms = params.delay_ms ?? 35;
     const preferBg = params.prefer_background ?? true;
     const target = { app: params.app, pid: params.pid, window_id: params.window_id };
-    const useBg = await this.canUseBackgroundPid(preferBg, target);
+    const useBg = await this.canUseBackgroundPid(preferBg, target, "key");
 
     const runDriverKey = async (bg: boolean) => {
       const bgParams = bg
@@ -1542,6 +1581,14 @@ export class HandsEngine {
         activeWindowId !== undefined
     );
     if (!hasTarget) return true;
+    const targetApp = ("app" in step && step.app) ? step.app : activeApp;
+    if (
+      dropsInactiveBackgroundPidEvents(targetApp) &&
+      step.action !== "key" &&
+      step.action !== "press_key"
+    ) {
+      return true;
+    }
     return !(await this.supportsBackgroundPidInput());
   }
 

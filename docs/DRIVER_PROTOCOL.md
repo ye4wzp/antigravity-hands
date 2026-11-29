@@ -131,28 +131,28 @@ Performs a background-safe native accessibility action on an element identified 
 - **Result**: `{ "performed": true, "method": "ax_press" }`
 
 ### 8. `click`
-Performs a synthetic mouse click (`left` / `right`, `click_count`: 1 or 2) at logical screen coordinates `(x, y)`.
-- **Params**: `{ "x": number, "y": number, "button"?: "left" | "right", "click_count"?: number, "restore_cursor"?: boolean }`
+Performs a mouse click (`left` / `right`, `click_count`: 1 or 2) at logical screen coordinates `(x, y)`. When `background: true` is passed on supported drivers (`background_pid_input` / `background_window_input`), delivers directly to the target window/PID without moving the hardware cursor (`0 px`) or stealing focus.
+- **Params**: `{ "x": number, "y": number, "button"?: "left" | "right", "click_count"?: number, "restore_cursor"?: boolean, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }`
 
 ### 9. `move_mouse` / `drag` / `scroll`
 - `move_mouse`: `{ "x": number, "y": number }`
-- `drag`: `{ "x1": number, "y1": number, "x2": number, "y2": number, "duration_ms"?: number }`
-- `scroll`: `{ "x": number, "y": number, "delta_x"?: number, "delta_y": number }`
+- `drag`: `{ "x1": number, "y1": number, "x2": number, "y2": number, "duration_ms"?: number, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }`
+- `scroll`: `{ "x": number, "y": number, "delta_x"?: number, "delta_y": number, "repeat"?: number, "delay_ms"?: number, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }`
 
 ### 10. `type_text`
-Enters UTF-8 text reliably (supports ASCII + CJK/Emoji via lossless clipboard save → write → paste → restore when `method` is `"auto"` or `"clipboard"`).
-- **Params**: `{ "text": string, "method"?: "auto" | "clipboard" | "keystrokes", "clear_first"?: boolean }`
+Enters UTF-8 text reliably (background Unicode `postToPid` when `background: true` and `method != "clipboard"`, or lossless clipboard save → write → paste → restore in foreground).
+- **Params**: `{ "text": string, "method"?: "auto" | "clipboard" | "keystrokes", "clear_first"?: boolean, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }`
 
 ### 11. `press_key` / `hotkey`
-- `press_key`: `{ "key": string, "modifiers"?: string[] }`
-- `hotkey`: `{ "keys": string[] }` (e.g., `["cmd", "k"]`, `["ctrl", "shift", "p"]`)
+- `press_key`: `{ "key": string, "modifiers"?: string[], "repeat"?: number, "delay_ms"?: number, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }`
+- `hotkey`: `{ "keys": string[], "repeat"?: number, "delay_ms"?: number, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }` (e.g., `["cmd", "k"]`, `["ctrl", "shift", "p"]`)
 
 ### 12. `focus_app` / `capture_focus_state` / `restore_focus_state`
-- `focus_app`: `{ "app"?: string, "pid"?: number, "window_id"?: number }`
+- `focus_app`: `{ "app"?: string, "pid"?: number, "window_id"?: number }` (when `window_id` is specified, raises ONLY that window without un-minimizing unrelated windows)
 - `capture_focus_state`: Returns `{ "pid": number, "app": string, "cursor": { "x": number, "y": number } }`
 - `restore_focus_state`: Restores previously captured frontmost app and/or cursor coordinates.
 
 ### 13. `hud_show` / `hud_hide` / `release_keys`
-- `hud_show`: `{ "bounds"?: Rect, "status": string, "state"?: "working" | "waiting" | "stopped" }` — Displays screenshot-invisible window glow and floating status pill.
+- `hud_show`: `{ "bounds"?: Rect, "status": string, "state"?: "working" | "waiting" | "stopped", "allow_mouse_yield"?: boolean }` — Displays screenshot-invisible window glow and floating status pill; set `allow_mouse_yield: false` during pure background zero-focus steps so human foreground mouse movement does not trigger false emergency stops while `Esc` remains armed.
 - `hud_hide`: Hides HUD overlay immediately.
 - `release_keys`: Explicitly emits key-up events for all modifier keys (`cmd`, `ctrl`, `alt`, `shift`) and hides HUD (called by Antigravity `Stop` hook).

@@ -654,4 +654,75 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
       "foreground fallback must abort cleanly when focus_app cannot activate target"
     );
   });
+
+  it("uses Tier-1 background AXPress on Safari & WPS/WeChat while avoiding silent dropped postToPid coordinate clicks", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const smartDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.8.1",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["ax_tree", "background_ax", "background_pid_input", "background_window_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "ax_snapshot") {
+          return {
+            app: String(params?.app ?? "Safari浏览器"),
+            pid: 700,
+            window_id: 4029,
+            window_title: "Demo",
+            window_bounds: { x: 100, y: 90, width: 720, height: 590 },
+            nodes: [
+              {
+                ref: "@e1",
+                role: "AXButton",
+                label: "Submit",
+                value: null,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                bounds: { x: 140, y: 180, width: 120, height: 40 },
+                actions: ["AXPress"],
+                path: [0, 1],
+              },
+            ],
+            truncated: false,
+          } as T;
+        }
+        if (method === "capture_focus_state") {
+          return { pid: 700, app: "WPS Office" } as T;
+        }
+        if (method === "focus_app") {
+          return { ok: true, app: String(params?.app ?? "WPS Office"), pid: 700, is_frontmost: true } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const engine = new HandsEngine(smartDriver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    // 1. Safari AXButton -> uses Tier-1 background AXPress cleanly
+    const safSnap = await engine.takeSnapshot({ app: "Safari浏览器" });
+    const safBtnClick = await engine.clickTarget({ ref: "@e1", snapshot_id: safSnap.snapshot_id });
+    assert.equal(safBtnClick.method, "background_ax_press");
+
+    // 2. WPS Office coordinate click -> avoids silent dropped Qt postToPid click and routes to foreground
+    const wpsCoordClick = await engine.clickTarget({ app: "WPS Office", x: 300, y: 260 });
+    assert.equal(wpsCoordClick.method, "synthetic_click");
+    const lastClick = calls.filter((c) => c.method === "click").at(-1);
+    assert.equal(lastClick?.params?.background, undefined);
+
+    // 3. Safari PageDown key -> still uses background PID delivery
+    await engine.pressKeyOrChord({ app: "Safari浏览器", window_id: 4029, key: "pagedown" });
+    const keyCall = calls.find((c) => c.method === "press_key");
+    assert.equal(keyCall?.params?.background, true);
+  });
 });

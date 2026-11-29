@@ -3,6 +3,9 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 enum WindowManager {
     private static let localizedAliasMap: [String: [String]] = [
         "备忘录": ["Notes", "com.apple.Notes"],
@@ -341,7 +344,8 @@ enum WindowManager {
                 if running.isHidden {
                     running.unhide()
                 }
-                _ = running.activate(options: [.activateAllWindows])
+                let opts: NSApplication.ActivationOptions = windowId != nil ? [] : [.activateAllWindows]
+                _ = running.activate(options: opts)
             }
             if Permissions.hasAccessibility() {
                 let appEl = AXUIElementCreateApplication(pid_t(target.pid))
@@ -350,13 +354,27 @@ enum WindowManager {
         }
         activateOnce()
 
-        // Step 2: Un-minimize & AXRaise via Accessibility API
+        // Step 2: Un-minimize & AXRaise via Accessibility API.
+        // When a specific window_id was requested, target ONLY that window so we never
+        // accidentally un-minimize or raise another window of the same app on top of it.
         if Permissions.hasAccessibility() {
             let appEl = AXUIElementCreateApplication(pid_t(target.pid))
             var windowsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
                let axWindows = windowsRef as? [AXUIElement] {
-                for w in axWindows {
+                let requestedWid = windowId ?? (target.window_id > 0 ? target.window_id : nil)
+                var targeted: [AXUIElement] = []
+                if let wantWid = requestedWid {
+                    for w in axWindows {
+                        var cgWid: CGWindowID = 0
+                        if _AXUIElementGetWindow(w, &cgWid) == .success, Int(cgWid) == wantWid {
+                            targeted.append(w)
+                            break
+                        }
+                    }
+                }
+                let toRaise = targeted.isEmpty ? axWindows : targeted
+                for w in toRaise {
                     var minRef: CFTypeRef?
                     if AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minRef) == .success,
                        let isMin = (minRef as? NSNumber)?.boolValue, isMin {
@@ -364,6 +382,7 @@ enum WindowManager {
                         unminimized = true
                     }
                     AXUIElementPerformAction(w, kAXRaiseAction as CFString)
+                    AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
                 }
             }
         }

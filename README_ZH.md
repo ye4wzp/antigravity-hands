@@ -60,7 +60,7 @@ npx -y antigravity-hands doctor
   <img src="https://raw.githubusercontent.com/ye4wzp/antigravity-hands/main/docs/media/demo-walkthrough.gif" alt="Antigravity Hands 实时演示：70ms GPU 实时预览 Sidecar、87ms Chrome AX 唤醒、78 编号标注、后台无抢焦操控与实测基准对比" width="92%" />
 </p>
 
-- **真正后台无抢焦事件投递（macOS `v0.8.0` 默认开启）**：三层分层路由——原生应用优先 `AXPress`/`AXSetValue`，Chrome / Electron / OCR / 坐标操作直接走**窗口定向 `CGEventPostToPid`** + 独立 `privateState` 事件源（点击、双击、右键、平滑滚轮、拖拽、中文/ASCII 键入与快捷键全部直投目标进程），**前台不抢焦、物理鼠标纹丝不动（`0 px`）、不碰你的剪贴板**；后台步骤自动关闭 `mouse_yield`（你在前台自由晃鼠标办公不会误触发急停，同时保留 `Esc` 一键急停）；需要强制前台时传 `prefer_background: false` 即可无缝切换并受 `focus_mismatch` 守卫保护。
+- **真正后台无抢焦事件投递（macOS `v0.8.1` 智能三层路由）**：原生 Cocoa/SwiftUI 与 Safari/WPS 的无障碍控件优先走 Tier-1 `AXPress`/`AXSetValue`；Chrome / Chromium / Electron / 原生应用坐标操作默认走 Tier-2 **窗口定向 `CGEventPostToPid`** + 独立 `privateState` 事件源（点击、双击、右键、拖拽、平滑滚轮、200+ 字长中文 100% 零丢字、`clear_first` 零抢焦清空与快捷键全部直投目标进程），**前台不抢焦、物理鼠标 `0 px` 位移、不碰剪贴板、并发晃鼠标不误触发急停**；针对 Qt（WPS/微信）与 WebKit（Safari）非 AX 操作自动切 Tier-3 前台回退并受 `focus_mismatch` 守卫保护，彻底杜绝静默丢点击。
 - **Antigravity.app 原生实时预览驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开零依赖控制台——后台 GPU 静默抓帧（~70ms/帧，动作后 180ms 立即补刷，三级自适应 `0.8s / 2.2s / 5s` 节流，像素去重双缓冲无闪烁）、**`● Live: ON / PAUSED`** 开关、Windows 列表一键 **`Watch`** 后台盯着任意窗口、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）** 与 **一键可视化急停**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
 - **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、跨 realm 正则匹配与空间检索（`findBelow`/`findNear`/`isNearBottom`）、FIFO 串行队列与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
 - **三层混合感知 + 浏览器 DOM 唤醒（专治 Chrome / 微信 / WPS / 飞书 / Electron）**：
@@ -116,7 +116,7 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # 编译 TypeScript 核心 + 签名 macOS Swift 原生驱动
-npm test                   # 运行 30 项单元测试、沙盒、Sidecar 与 MCP 协议测试
+npm test                   # 运行 31 项单元测试、沙盒、Sidecar 与 MCP 协议测试
 node dist/cli.js install
 node dist/cli.js doctor
 ```

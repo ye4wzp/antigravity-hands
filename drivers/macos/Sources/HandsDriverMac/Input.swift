@@ -372,8 +372,13 @@ enum InputEngine {
 
         if let bg = backgroundTarget, method != "clipboard" {
             if clearFirst {
-                _ = try hotkey(keys: ["cmd", "a"], backgroundTarget: bg)
-                Thread.sleep(forTimeInterval: 0.04)
+                // Use responder document-navigation commands (Cmd+Up -> Cmd+Shift+Down -> Backspace)
+                // instead of menu-bar Cmd+A: clears both single-line inputs and multi-line textareas
+                // reliably in Chromium AND Cocoa without triggering menu activation / focus steal!
+                _ = try hotkey(keys: ["cmd", "up"], backgroundTarget: bg)
+                Thread.sleep(forTimeInterval: 0.03)
+                _ = try hotkey(keys: ["cmd", "shift", "down"], backgroundTarget: bg)
+                Thread.sleep(forTimeInterval: 0.03)
                 _ = try pressKey(key: "backspace", modifiers: [], backgroundTarget: bg)
                 Thread.sleep(forTimeInterval: 0.04)
             }

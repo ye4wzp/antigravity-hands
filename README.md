@@ -61,7 +61,7 @@ npx -y antigravity-hands doctor
 
 | Capability | Typical Screenshot MCP | Antigravity Hands (`v0.8.0`) |
 | :--- | :--- | :--- |
-| **Zero-Focus Background Mode** | Hijacks foreground window & hardware mouse | **3-Tier macOS Background Delivery**: `AXPress`/`AXSetValue` → window-routed `CGEventPostToPid` (works on **Chrome + Cocoa/SwiftUI**, `0 px` cursor move, `0` focus steals, `mouse_yield` disabled during BG steps) → foreground fallback (`prefer_background: false`) |
+| **Zero-Focus Background Mode** | Hijacks foreground window & hardware mouse | **Framework-Smart 3-Tier macOS Delivery (`v0.8.1`)**: Tier-1 `AXPress`/`AXSetValue` (Native + Safari/WPS AX) → Tier-2 window-routed `CGEventPostToPid` (full BG click/dbl/right/drag/scroll/202-char CJK/`clear_first` on **Chrome + Cocoa/SwiftUI**, `0 px` cursor move, `0` focus steals) → Tier-3 guarded foreground fallback for Qt/WebKit non-AX ops (`prefer_background: false`) |
 | **Multi-Step Loops** | 1 LLM turn per click/scroll | **Codex-style `hands_script` JS sandbox** (`if`/`for`/`while`, persistent `state`, spatial `findBelow`/`findNear`) + native `repeat` bursting |
 | **Element Targeting** | Fragile pixel coordinates | **Hybrid `hands_observe`** (batched AX + `AXEnhancedUserInterface` Chrome DOM wakeup + smart OCR noise stripping) + **Set-of-Marks** badges |
 | **Live Preview &amp; Capture** | Slow CLI temp PNGs (1.5MB+) | **70 ms GPU `ScreenCaptureKit` + `ImageIO`** · **3-tier adaptive SSE Live Console (`0.8s / 2s / 5s`)** · `0.0%` idle CPU · `<0.2ms` blank-frame guard |
@@ -169,7 +169,7 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # Builds TypeScript core + signed macOS Swift driver
-npm test                   # Runs 30 unit, sandbox, sidecar & MCP protocol tests
+npm test                   # Runs 31 unit, sandbox, sidecar & MCP protocol tests
 node dist/cli.js install
 node dist/cli.js doctor
 ```

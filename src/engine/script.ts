@@ -146,11 +146,19 @@ export class HandsScriptRunner {
       }
     };
 
-    const allowMouseYieldFor = async (opts?: { prefer_background?: boolean; app?: string; window_id?: number; ref?: string }) => {
+    const allowMouseYieldFor = async (
+      opts?: { prefer_background?: boolean; app?: string; window_id?: number; ref?: string },
+      kind: "mouse" | "type" | "key" = "mouse"
+    ) => {
       if (opts?.prefer_background === false) return true;
-      const hasTarget = Boolean(opts?.ref || opts?.app || opts?.window_id !== undefined || activeApp || activeWindowId !== undefined);
-      if (!hasTarget) return true;
-      return !(await this.engine.supportsBackgroundPidInput());
+      const targetApp = opts?.app ?? activeApp;
+      const targetWin = opts?.window_id ?? activeWindowId;
+      if (!opts?.ref && !targetApp && targetWin === undefined) return true;
+      return !(await this.engine.willUseBackgroundPid(
+        true,
+        { app: targetApp, window_id: targetWin },
+        kind
+      ));
     };
 
     const normalizeClickArg = (
