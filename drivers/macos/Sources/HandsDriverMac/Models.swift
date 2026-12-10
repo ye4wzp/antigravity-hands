@@ -215,6 +215,8 @@ struct ScreenshotResultDTO: Encodable {
     let app: String?
     let window_id: Int?
     let marks: [AnnotatedMarkDTO]?
+    let capture_backend: String?
+    let sck_timed_out: Bool?
 }
 
 struct OcrLineDTO: Encodable {
@@ -228,11 +230,14 @@ struct OcrResultDTO: Encodable {
     let app: String?
     let window_id: Int?
     let lines: [OcrLineDTO]
+    let capture_backend: String?
+    let sck_timed_out: Bool?
 }
 
 struct FocusStateDTO: Encodable {
     let pid: Int?
     let app: String?
+    let window_id: Int?
     let cursor: PointDTO?
 }
 
@@ -250,6 +255,8 @@ struct HealthDTO: Encodable {
     let permissions: PermissionsDTO
     let capabilities: [String]
     let emergency_stopped: Bool
+    let rss_mb: Double?
+    let sck_circuit_open: Bool?
 }
 
 struct SimpleOKDTO: Encodable {

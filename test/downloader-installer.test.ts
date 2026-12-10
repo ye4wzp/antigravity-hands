@@ -9,6 +9,7 @@ import {
   parseSha256Sums,
   verifyBufferSha256,
 } from "../src/driver/downloader.js";
+import { prepareIsolatedMacBinary } from "../src/driver/client.js";
 import { installPlugin, uninstallPlugin } from "../src/installer/index.js";
 
 describe("Prebuilt Driver Downloader & Self-Contained Installer", () => {
@@ -71,6 +72,32 @@ describe("Prebuilt Driver Downloader & Self-Contained Installer", () => {
       assert.equal(fs.existsSync(res.targetDir), false);
     } finally {
       fs.rmSync(tmpWorkspace, { recursive: true, force: true });
+    }
+  });
+
+  it("clones distinct isolated executable paths per driver client instance to avoid macOS replayd collisions", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-iso-src-"));
+    const srcBin = path.join(tmpDir, "antigravity-hands-driver-macos");
+    const created: string[] = [];
+    try {
+      fs.writeFileSync(srcBin, Buffer.from("#!/bin/sh\necho ok\n"));
+      fs.chmodSync(srcBin, 0o755);
+
+      const mcpBin = prepareIsolatedMacBinary(srcBin, "mcp");
+      const sidecarBin = prepareIsolatedMacBinary(srcBin, "sidecar");
+      created.push(mcpBin, sidecarBin);
+
+      assert.notEqual(mcpBin, srcBin);
+      assert.notEqual(sidecarBin, srcBin);
+      assert.notEqual(mcpBin, sidecarBin);
+      assert.ok(fs.existsSync(mcpBin));
+      assert.ok(fs.existsSync(sidecarBin));
+      assert.equal(fs.readFileSync(mcpBin, "utf8"), fs.readFileSync(srcBin, "utf8"));
+    } finally {
+      for (const p of created) {
+        fs.rmSync(p, { force: true });
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

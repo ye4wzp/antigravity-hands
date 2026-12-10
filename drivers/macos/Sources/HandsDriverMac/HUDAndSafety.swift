@@ -12,6 +12,7 @@ final class SafetyGuard {
     private var hudVisible = false
     private var allowMouseYield = true
     private var syntheticSuppressUntil: Date = .distantPast
+    private var syntheticEscSuppressUntil: Date = .distantPast
     private var lastObservedRealPoint: CGPoint?
     private var realMoveWindowStart: Date = .distantPast
     private var realMoveAccumDist: Double = 0
@@ -30,6 +31,13 @@ final class SafetyGuard {
         if keyMonitor == nil {
             keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 if event.keyCode == 53 { // Escape key
+                    if let cg = event.cgEvent,
+                       cg.getIntegerValueField(.eventSourceUserData) == SafetyGuard.syntheticEventTag {
+                        return
+                    }
+                    if self?.isSyntheticEscSuppressed() == true {
+                        return
+                    }
                     self?.triggerEmergencyStop(reason: "Esc pressed by user")
                 }
             }
@@ -141,6 +149,18 @@ final class SafetyGuard {
         realMoveAccumDist = 0
         realMoveEvents = 0
         lock.unlock()
+    }
+
+    func markSyntheticEscape(suppressDuration: TimeInterval = 0.25) {
+        lock.lock()
+        syntheticEscSuppressUntil = max(syntheticEscSuppressUntil, Date().addingTimeInterval(suppressDuration))
+        lock.unlock()
+    }
+
+    private func isSyntheticEscSuppressed() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return Date() < syntheticEscSuppressUntil
     }
 
     func triggerEmergencyStop(reason: String) {

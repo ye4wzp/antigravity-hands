@@ -1,6 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  AuditLogger,
+  type AnomalyCode,
+  type AuditSeverity,
+  type AuditSource,
+} from "../diagnostics/audit.js";
 import type { DriverHealth, Rect } from "../types.js";
 
 export type TelemetryEventMode =
@@ -50,6 +56,8 @@ export interface TelemetryDriverInfo {
     screen_recording: boolean;
   };
   capabilities: string[];
+  rss_mb?: number;
+  sck_circuit_open?: boolean;
 }
 
 export interface RuntimePolicyState {
@@ -142,8 +150,14 @@ export class TelemetryStore {
   public readonly framePath: string;
   public readonly framesDir: string;
   public readonly enabled: boolean;
+  public readonly audit: AuditLogger;
 
-  constructor(options?: { dir?: string; enabled?: boolean }) {
+  constructor(options?: {
+    dir?: string;
+    enabled?: boolean;
+    audit?: AuditLogger;
+    auditDir?: string;
+  }) {
     const runningUnderNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
     const hasExplicitDir = Boolean(options?.dir || process.env.ANTIGRAVITY_HANDS_TELEMETRY_DIR);
     this.enabled = options?.enabled ?? (!runningUnderNodeTest || hasExplicitDir);
@@ -151,6 +165,12 @@ export class TelemetryStore {
     this.statePath = path.join(this.dir, "state.json");
     this.framePath = path.join(this.dir, "latest-frame.bin");
     this.framesDir = path.join(this.dir, "frames");
+    this.audit =
+      options?.audit ??
+      new AuditLogger({
+        dir: options?.auditDir,
+        enabled: options?.auditDir ? true : undefined,
+      });
   }
 
   public readState(): TelemetryState {
@@ -249,7 +269,7 @@ export class TelemetryStore {
     });
   }
 
-  public updateDriverInfo(health: DriverHealth): void {
+  public updateDriverInfo(health: DriverHealth, source: AuditSource = "mcp"): void {
     this.update((s) => {
       s.driver_info = {
         driver: health.driver,
@@ -259,12 +279,44 @@ export class TelemetryStore {
         os_version: health.os_version,
         permissions: { ...health.permissions },
         capabilities: [...health.capabilities],
+        rss_mb: health.rss_mb,
+        sck_circuit_open: health.sck_circuit_open,
       };
       if (health.emergency_stopped && !s.emergency_stopped) {
         s.emergency_stopped = true;
         s.emergency_reason = "Triggered by Esc / mouse takeover";
       }
     });
+
+    this.checkDriverHealthAnomalies(health, source);
+  }
+
+  public checkDriverHealthAnomalies(health: DriverHealth, source: AuditSource = "driver"): void {
+    const rssWarnThresholdMb = 250;
+    const highMem = typeof health.rss_mb === "number" && health.rss_mb > rssWarnThresholdMb;
+    const circuitOpen = health.sck_circuit_open === true;
+    if (!highMem && !circuitOpen) return;
+
+    const reasons: string[] = [];
+    if (highMem) reasons.push(`driver RSS=${health.rss_mb}MB (>${rssWarnThresholdMb}MB)`);
+    if (circuitOpen) reasons.push("ScreenCaptureKit circuit breaker open (fell back to CLI)");
+
+    this.audit.record(
+      {
+        source,
+        tool: "driver_health",
+        mode: "system",
+        ok: true,
+        severity: "warn",
+        anomalies: ["driver_resource_warn"],
+        summary: reasons.join("; "),
+        meta: {
+          ...(typeof health.rss_mb === "number" ? { rss_mb: health.rss_mb } : {}),
+          ...(circuitOpen ? { sck_circuit_open: true } : {}),
+        },
+      },
+      { throttleKey: `driver_resource_warn:${source}`, throttleMs: 5 * 60 * 1000 }
+    );
   }
 
   public setEmergencyStop(stopped: boolean, reason?: string): TelemetryState {
@@ -351,12 +403,35 @@ export class TelemetryStore {
       window_id?: number | null;
       increment_scripts?: boolean;
       click_point?: { x: number; y: number };
+      source?: AuditSource;
+      severity?: AuditSeverity;
+      anomalies?: AnomalyCode[];
+      meta?: Record<string, string | number | boolean>;
+      skip_audit?: boolean;
     }
   ): TelemetryState {
+    const nowIso = new Date().toISOString();
+    if (!input.skip_audit) {
+      this.audit.record({
+        ts: nowIso,
+        source: input.source ?? (input.mode === "script" ? "script" : "mcp"),
+        tool: input.tool,
+        mode: input.mode,
+        app: input.app,
+        window_id: input.window_id,
+        duration_ms: input.duration_ms,
+        ok: input.ok,
+        severity: input.severity,
+        error_code: input.error_code,
+        anomalies: input.anomalies,
+        summary: input.summary,
+        meta: input.meta,
+      });
+    }
     return this.update((s) => {
       const ev: TelemetryEvent = {
         id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        ts: new Date().toISOString(),
+        ts: nowIso,
         tool: input.tool,
         mode: input.mode,
         app: input.app ?? s.current_app,

@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { StdioDriverClient } from "../driver/client.js";
+import type { AuditSummary } from "../diagnostics/audit.js";
 import { getPackageVersion } from "../driver/locator.js";
 import { signalLiveDrivers } from "../hooks/runner.js";
 import type {
@@ -187,6 +188,8 @@ export class HandsSidecarServer {
   private lastViewerInteractionAt = 0;
   private lastActionEventId = "";
   private lastActionAt = 0;
+  private cachedDiagnostics: AuditSummary | null = null;
+  private cachedDiagnosticsAt = 0;
 
   constructor(options?: HandsSidecarOptions) {
     const envPort = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT
@@ -200,7 +203,8 @@ export class HandsSidecarServer {
       process.env.ANTIGRAVITY_SIDECAR_AUTH_TOKEN ??
       process.env.ANTIGRAVITY_SIDECAR_WEB_TOKEN;
     this.telemetry = options?.telemetry ?? new TelemetryStore();
-    this.driverFactory = options?.driverFactory ?? (() => new StdioDriverClient());
+    this.driverFactory =
+      options?.driverFactory ?? (() => new StdioDriverClient({ instanceTag: "sidecar" }));
     this.writeServerInfo = options?.writeServerInfo ?? !process.env.NODE_TEST_CONTEXT;
     this.liveStreamEnabled = options?.liveStream ?? !process.env.NODE_TEST_CONTEXT;
     this.liveActiveIntervalMs = Math.max(50, options?.liveActiveIntervalMs ?? 750);
@@ -337,9 +341,43 @@ export class HandsSidecarServer {
 
   private getDriver(): IDriverClient {
     if (!this.driver) {
-      this.driver = this.driverFactory();
+      const drv = this.driverFactory();
+      if (drv instanceof StdioDriverClient) {
+        drv.setUnexpectedExitHandler((info) => {
+          this.telemetry.audit.record({
+            source: "sidecar",
+            tool: "sidecar_driver",
+            mode: "system",
+            ok: false,
+            severity: "error",
+            error_code: "driver_unavailable",
+            anomalies: ["driver_exit"],
+            summary: `Sidecar driver (${info.instanceTag}) exited unexpectedly (code=${info.code}, signal=${info.signal})`,
+          });
+          this.cachedDiagnosticsAt = 0;
+        });
+      }
+      this.driver = drv;
     }
     return this.driver;
+  }
+
+  private getDiagnosticsCached(forceRefresh = false, hours = 24): AuditSummary {
+    const now = Date.now();
+    if (
+      !forceRefresh &&
+      hours === 24 &&
+      this.cachedDiagnostics &&
+      now - this.cachedDiagnosticsAt < 3000
+    ) {
+      return this.cachedDiagnostics;
+    }
+    const summary = this.telemetry.audit.summarize({ hours, maxRecentIssues: 15 });
+    if (hours === 24) {
+      this.cachedDiagnostics = summary;
+      this.cachedDiagnosticsAt = now;
+    }
+    return summary;
   }
 
   private validateToken(req: IncomingMessage, url: URL): boolean {
@@ -395,14 +433,27 @@ export class HandsSidecarServer {
   }
 
   private formatStatePayload(state: TelemetryState) {
+    const diag = this.getDiagnosticsCached(false, 24);
     return {
       server_version: getPackageVersion(),
       state,
       live_stream: this.getLiveStreamStatus(state),
+      diagnostics: {
+        window_hours: diag.window_hours,
+        total_ops: diag.total_ops,
+        error_ops: diag.error_ops,
+        warn_ops: diag.warn_ops,
+        success_rate: diag.success_rate,
+        latency_ms: diag.latency_ms,
+        anomaly_counts: diag.anomaly_counts,
+        error_counts: diag.error_counts,
+        recent_issues: diag.recent_issues.slice(0, 10),
+      },
     };
   }
 
   private makeBroadcastKey(state: TelemetryState): string {
+    const diag = this.getDiagnosticsCached(false, 24);
     return [
       state.version,
       state.updated_at,
@@ -413,6 +464,9 @@ export class HandsSidecarServer {
       this.livePinnedWindowId ?? "",
       this.liveFramesStreamed,
       this.liveLastError ?? "",
+      diag.error_ops,
+      diag.warn_ops,
+      diag.recent_issues[0]?.ts ?? "",
     ].join(":");
   }
 
@@ -492,6 +546,30 @@ export class HandsSidecarServer {
       this.liveLastError = null;
       this.liveLastCaptureMs = Date.now() - started;
 
+      const latencyThresholdMs = this.liveFramesStreamed === 0 ? 2500 : 1200;
+      if (
+        shot.capture_backend === "screencapture" ||
+        shot.sck_timed_out === true ||
+        this.liveLastCaptureMs > latencyThresholdMs
+      ) {
+        this.telemetry.audit.record(
+          {
+            source: "sidecar",
+            tool: "live_stream_capture",
+            mode: "observe",
+            app: shot.app ?? targetApp ?? "Desktop",
+            window_id: shot.window_id ?? targetWindowId ?? null,
+            duration_ms: this.liveLastCaptureMs,
+            ok: true,
+            severity: "warn",
+            anomalies: ["capture_degraded"],
+            summary: `Live preview degraded (${this.liveLastCaptureMs}ms, backend=${shot.capture_backend ?? "unknown"}${shot.sck_timed_out ? ", sck_timeout" : ""})`,
+          },
+          { throttleKey: "sidecar:live_capture_degraded", throttleMs: 60_000 }
+        );
+        this.cachedDiagnosticsAt = 0;
+      }
+
       const buf = Buffer.from(shot.data_base64, "base64");
       const resolvedApp = shot.app ?? targetApp ?? "Desktop";
       const targetKey = `${resolvedApp}:${shot.window_id ?? ""}`;
@@ -535,6 +613,19 @@ export class HandsSidecarServer {
     } catch (err) {
       if (this.stopped) return;
       const msg = err instanceof Error ? err.message : String(err);
+      this.telemetry.audit.record(
+        {
+          source: "sidecar",
+          tool: "live_stream_capture",
+          mode: "observe",
+          ok: false,
+          severity: "error",
+          error_code: "capture_error",
+          summary: `Live stream error: ${msg.slice(0, 160)}`,
+        },
+        { throttleKey: `sidecar:live_err:${msg.slice(0, 60)}`, throttleMs: 60_000 }
+      );
+      this.cachedDiagnosticsAt = 0;
       if (msg !== this.liveLastError) {
         this.liveLastError = msg;
         this.broadcastNow(this.telemetry.readState());
@@ -698,6 +789,14 @@ export class HandsSidecarServer {
       return;
     }
 
+    if (method === "GET" && pathname === "/api/diagnostics") {
+      const hoursParam = Number.parseFloat(url.searchParams.get("hours") ?? "24");
+      const hours = Number.isFinite(hoursParam) && hoursParam > 0 ? Math.round(hoursParam) : 24;
+      const summary = this.getDiagnosticsCached(true, hours);
+      this.sendJson(res, { ok: true, diagnostics: summary });
+      return;
+    }
+
     if (method === "GET" && pathname === "/api/events") {
       res.socket?.setNoDelay?.(true);
       res.writeHead(200, {
@@ -795,7 +894,8 @@ export class HandsSidecarServer {
     if (method === "GET" && pathname === "/api/health") {
       try {
         const health = await this.getDriver().call<DriverHealth>("health");
-        this.telemetry.updateDriverInfo(health);
+        this.telemetry.updateDriverInfo(health, "sidecar");
+        this.cachedDiagnosticsAt = 0;
         const state = this.telemetry.readState();
         this.broadcastNow(state);
         this.sendJson(res, { ok: true, health, state });
@@ -886,14 +986,22 @@ export class HandsSidecarServer {
         );
         this.lastLiveBuffer = null;
 
+        const captureMs = Date.now() - start;
+        const degraded =
+          shot.capture_backend === "screencapture" ||
+          shot.sck_timed_out === true ||
+          (!annotate && captureMs > 1200);
         const state = this.telemetry.recordEvent({
+          source: "sidecar",
           tool: annotate ? "console_capture_som" : "console_capture",
           mode: "observe",
           app: shot.app ?? app ?? "Desktop",
-          summary: `${shot.width}x${shot.height}${annotate ? ` · SoM ${shot.marks?.length ?? 0} marks` : ""}`,
-          duration_ms: Date.now() - start,
+          summary: `${shot.width}x${shot.height}${annotate ? ` · SoM ${shot.marks?.length ?? 0} marks` : ""}${shot.capture_backend === "screencapture" ? " [cli-fallback]" : ""}`,
+          duration_ms: captureMs,
           ok: true,
+          anomalies: degraded ? ["capture_degraded"] : undefined,
         });
+        this.cachedDiagnosticsAt = 0;
         this.broadcastNow(state);
         this.sendJson(res, { ok: true, frame, state });
       } catch (err) {

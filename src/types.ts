@@ -87,6 +87,8 @@ export interface ScreenshotResult {
   app?: string;
   window_id?: number;
   marks?: AnnotatedMark[];
+  capture_backend?: string;
+  sck_timed_out?: boolean;
 }
 
 export interface OcrLine {
@@ -100,6 +102,8 @@ export interface OcrResult {
   app?: string;
   window_id?: number;
   lines: OcrLine[];
+  capture_backend?: string;
+  sck_timed_out?: boolean;
 }
 
 export type ObserveMode = "auto" | "ax" | "ocr" | "both";
@@ -120,6 +124,7 @@ export interface ObserveResult {
 export interface FocusState {
   pid?: number;
   app?: string;
+  window_id?: number;
   cursor?: Point;
 }
 
@@ -137,6 +142,8 @@ export interface DriverHealth {
   permissions: DriverPermissions;
   capabilities: string[];
   emergency_stopped: boolean;
+  rss_mb?: number;
+  sck_circuit_open?: boolean;
 }
 
 export type DriverErrorCode =

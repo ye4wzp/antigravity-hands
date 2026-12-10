@@ -1,4 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import readline from "node:readline";
 import { HandsError, type DriverRequest, type DriverResponse, type IDriverClient } from "../types.js";
 import { locateDriverBinary } from "./locator.js";
@@ -10,6 +13,83 @@ interface PendingCall {
   method: string;
 }
 
+const ISOLATED_BIN_SUBDIR = "antigravity-hands-bin";
+const activeIsolatedBinaries = new Set<string>();
+let exitCleanupRegistered = false;
+let clientInstanceSeq = 0;
+
+function registerIsolatedBinaryCleanup(): void {
+  if (exitCleanupRegistered) return;
+  exitCleanupRegistered = true;
+  process.once("exit", () => {
+    for (const filePath of activeIsolatedBinaries) {
+      try {
+        fs.rmSync(filePath, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+    }
+    activeIsolatedBinaries.clear();
+  });
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function sweepStaleIsolatedBinaries(dir: string): void {
+  try {
+    for (const name of fs.readdirSync(dir)) {
+      const match = /-p(\d+)-\d+$/.exec(name);
+      if (!match) continue;
+      const ownerPid = Number.parseInt(match[1]!, 10);
+      if (ownerPid !== process.pid && !isProcessAlive(ownerPid)) {
+        try {
+          fs.rmSync(path.join(dir, name), { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * On macOS 14+/15+, ScreenCaptureKit/ReplayKit (`replayd`) keys XPC client sessions by
+ * resolved executable path. Spawning two concurrent driver processes from the same path
+ * (e.g. MCP + Sidecar or multiple MCP sessions) causes `replayd` to destroy both XPC ports
+ * and enter a high-CPU reconnect spin loop with 1.8s screenshot timeouts.
+ * Creating a per-instance APFS copy-on-write clone (`COPYFILE_CLONE`) gives each driver
+ * process its own executable path at ~0 disk cost while preserving the embedded ad-hoc signature.
+ */
+export function prepareIsolatedMacBinary(sourceBinaryPath: string, instanceTag = "cli"): string {
+  const safeTag = instanceTag.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20) || "cli";
+  const dir = path.join(os.tmpdir(), ISOLATED_BIN_SUBDIR);
+  fs.mkdirSync(dir, { recursive: true });
+  sweepStaleIsolatedBinaries(dir);
+
+  const base = path.basename(sourceBinaryPath);
+  const destPath = path.join(dir, `${base}-${safeTag}-p${process.pid}-${++clientInstanceSeq}`);
+  fs.rmSync(destPath, { force: true });
+  try {
+    fs.copyFileSync(sourceBinaryPath, destPath, fs.constants.COPYFILE_FICLONE);
+  } catch {
+    fs.copyFileSync(sourceBinaryPath, destPath);
+  }
+  fs.chmodSync(destPath, 0o755);
+  registerIsolatedBinaryCleanup();
+  activeIsolatedBinaries.add(destPath);
+  return destPath;
+}
+
 export class StdioDriverClient implements IDriverClient {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private pending = new Map<string, PendingCall>();
@@ -17,14 +97,63 @@ export class StdioDriverClient implements IDriverClient {
   private stderrTail: string[] = [];
   private binaryPathOverride?: string;
   private defaultTimeoutMs: number;
+  private instanceTag: string;
+  private isolateMacBinary: boolean;
+  private isolatedBinaryPath: string | null = null;
+  private closing = false;
+  private onUnexpectedExit?: (info: {
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    stderrTail: string[];
+    instanceTag: string;
+  }) => void;
 
-  constructor(options?: { binaryPath?: string; defaultTimeoutMs?: number }) {
+  constructor(options?: {
+    binaryPath?: string;
+    defaultTimeoutMs?: number;
+    instanceTag?: string;
+    isolateMacBinary?: boolean;
+    onUnexpectedExit?: (info: {
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      stderrTail: string[];
+      instanceTag: string;
+    }) => void;
+  }) {
     this.binaryPathOverride = options?.binaryPath;
     this.defaultTimeoutMs = options?.defaultTimeoutMs ?? 20_000;
+    this.instanceTag = options?.instanceTag ?? "client";
+    this.isolateMacBinary =
+      options?.isolateMacBinary ??
+      (process.platform === "darwin" && !process.env.NODE_TEST_CONTEXT);
+    this.onUnexpectedExit = options?.onUnexpectedExit;
+  }
+
+  public setUnexpectedExitHandler(
+    handler: (info: {
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      stderrTail: string[];
+      instanceTag: string;
+    }) => void
+  ): void {
+    this.onUnexpectedExit = handler;
   }
 
   public getStderrTail(): string[] {
     return [...this.stderrTail];
+  }
+
+  private cleanupIsolatedBinary(): void {
+    if (!this.isolatedBinaryPath) return;
+    const target = this.isolatedBinaryPath;
+    this.isolatedBinaryPath = null;
+    activeIsolatedBinaries.delete(target);
+    try {
+      fs.rmSync(target, { force: true });
+    } catch {
+      // ignore
+    }
   }
 
   private ensureProcess(): ChildProcessWithoutNullStreams {
@@ -43,11 +172,23 @@ export class StdioDriverClient implements IDriverClient {
       });
     }
 
-    const child = spawn(binaryPath, [], {
+    let spawnPath = binaryPath;
+    if (this.isolateMacBinary && process.platform === "darwin") {
+      try {
+        this.cleanupIsolatedBinary();
+        spawnPath = prepareIsolatedMacBinary(binaryPath, this.instanceTag);
+        this.isolatedBinaryPath = spawnPath;
+      } catch {
+        spawnPath = binaryPath;
+      }
+    }
+
+    const child = spawn(spawnPath, [], {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env },
     });
 
+    this.closing = false;
     this.proc = child;
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => this.handleLine(line));
@@ -65,14 +206,16 @@ export class StdioDriverClient implements IDriverClient {
       this.failAllPending(
         new HandsError({
           code: "driver_unavailable",
-          message: `Failed to spawn driver (${binaryPath}): ${err.message}`,
+          message: `Failed to spawn driver (${spawnPath}): ${err.message}`,
           retryable: true,
         })
       );
       this.proc = null;
+      this.cleanupIsolatedBinary();
     });
 
     child.on("exit", (code, signal) => {
+      const wasClosing = this.closing;
       const detail = this.stderrTail.slice(-5).join(" | ");
       this.failAllPending(
         new HandsError({
@@ -82,6 +225,19 @@ export class StdioDriverClient implements IDriverClient {
         })
       );
       this.proc = null;
+      this.cleanupIsolatedBinary();
+      if (!wasClosing && this.onUnexpectedExit) {
+        try {
+          this.onUnexpectedExit({
+            code,
+            signal,
+            stderrTail: [...this.stderrTail.slice(-5)],
+            instanceTag: this.instanceTag,
+          });
+        } catch {
+          // ignore callback errors
+        }
+      }
     });
 
     return child;
@@ -166,7 +322,11 @@ export class StdioDriverClient implements IDriverClient {
   }
 
   public async close(): Promise<void> {
-    if (!this.proc) return;
+    this.closing = true;
+    if (!this.proc) {
+      this.cleanupIsolatedBinary();
+      return;
+    }
     const child = this.proc;
     this.proc = null;
 
@@ -196,5 +356,6 @@ export class StdioDriverClient implements IDriverClient {
         resolve();
       }
     });
+    this.cleanupIsolatedBinary();
   }
 }

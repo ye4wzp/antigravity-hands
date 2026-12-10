@@ -18,6 +18,7 @@ import {
   type StoredSnapshot,
 } from "../types.js";
 import { SafetyPolicyEngine } from "../safety/policy.js";
+import type { AnomalyCode } from "../diagnostics/audit.js";
 import { TelemetryStore } from "../sidecar/telemetry.js";
 import { pickBestOcrLine } from "./matcher.js";
 import { SnapshotStore } from "./snapshot.js";
@@ -246,11 +247,25 @@ export class HandsEngine {
   private appMatchesFocus(
     expectedApp?: string,
     expectedPid?: number,
-    state?: FocusState | null
+    state?: FocusState | null,
+    expectedWindowId?: number
   ): boolean {
     if (!state) return false;
-    if (expectedPid && typeof state.pid === "number" && state.pid === expectedPid) {
+    // When both expectedPid and frontmost pid are known, enforce exact PID equality so
+    // two processes sharing the same app name (e.g. dual Chrome instances) never conflate.
+    if (expectedPid && typeof state.pid === "number") {
+      if (state.pid !== expectedPid) return false;
+      if (
+        expectedWindowId &&
+        typeof state.window_id === "number" &&
+        state.window_id !== expectedWindowId
+      ) {
+        return false;
+      }
       return true;
+    }
+    if (expectedWindowId && typeof state.window_id === "number") {
+      return state.window_id === expectedWindowId;
     }
     if (expectedApp && state.app) {
       const exp = expectedApp.trim().toLowerCase();
@@ -279,7 +294,16 @@ export class HandsEngine {
       .call<FocusState>("capture_focus_state")
       .catch(() => null);
     const beforeValid = Boolean(before && (before.app || typeof before.pid === "number"));
-    if (beforeValid && this.appMatchesFocus(target.app, target.pid, before)) {
+    // When an explicit window_id is targeted, only skip focus_app if we can confirm that
+    // exact window_id (not merely another window/process of the same app name) is frontmost.
+    const windowConfirmed =
+      !target.window_id ||
+      (typeof before?.window_id === "number" && before.window_id === target.window_id);
+    if (
+      beforeValid &&
+      windowConfirmed &&
+      this.appMatchesFocus(target.app, target.pid, before, target.window_id)
+    ) {
       return;
     }
 
@@ -319,10 +343,11 @@ export class HandsEngine {
     if (afterValid) {
       const expectedApp = focusRes?.app ?? target.app;
       const expectedPid = focusRes?.pid ?? target.pid;
-      if (!this.appMatchesFocus(expectedApp, expectedPid, after)) {
+      const expectedWin = focusRes?.window_id ?? target.window_id;
+      if (!this.appMatchesFocus(expectedApp, expectedPid, after, expectedWin)) {
         throw new HandsError({
           code: "focus_mismatch",
-          message: `Refused input: expected "${expectedApp ?? `pid:${expectedPid}`}" to be frontmost, but "${after!.app ?? `pid:${after!.pid}`}" is active. Aborted to avoid typing or clicking into the wrong app.`,
+          message: `Refused input: expected "${expectedApp ?? `pid:${expectedPid}`}"${expectedPid ? ` (pid ${expectedPid})` : ""} to be frontmost, but "${after!.app ?? `pid:${after!.pid}`}"${typeof after!.pid === "number" ? ` (pid ${after!.pid})` : ""} is active. Aborted to avoid typing or clicking into the wrong app.`,
           retryable: true,
         });
       }
@@ -455,15 +480,34 @@ export class HandsEngine {
     const ocrCount = Math.max(0, merged.nodes.length - axCount);
 
     const strategy = axRaw && ocrCount > 0 ? "ax+ocr" : axRaw ? "ax" : "ocr";
+    const observeDuration = Date.now() - start;
+    const anomalies: AnomalyCode[] = [];
+    if (mode === "auto" && axCount === 0 && ocrCount > 0) {
+      anomalies.push("ax_fallback_ocr");
+    }
+    if (
+      ocrRes?.capture_backend === "screencapture" ||
+      ocrRes?.sck_timed_out === true
+    ) {
+      anomalies.push("capture_degraded");
+    }
     this.telemetry.recordEvent({
       tool: "hands_observe",
       mode: "observe",
       app: merged.app,
       window_title: merged.window_title,
       window_id: merged.window_id,
-      summary: `${strategy} (ax=${axCount}, ocr=${ocrCount})`,
-      duration_ms: Date.now() - start,
+      summary: `${strategy} (ax=${axCount}, ocr=${ocrCount})${ocrRes?.capture_backend === "screencapture" ? " [cli-fallback]" : ""}`,
+      duration_ms: observeDuration,
       ok: true,
+      anomalies: anomalies.length > 0 ? anomalies : undefined,
+      meta: {
+        strategy,
+        ax_count: axCount,
+        ocr_count: ocrCount,
+        ...(ocrRes?.capture_backend ? { capture_backend: ocrRes.capture_backend } : {}),
+        ...(ocrRes?.sck_timed_out ? { sck_timed_out: true } : {}),
+      },
     });
 
     return {
@@ -524,14 +568,24 @@ export class HandsEngine {
       },
       shot.data_base64
     );
+    const shotDuration = Date.now() - start;
+    const captureDegraded =
+      shot.capture_backend === "screencapture" ||
+      shot.sck_timed_out === true ||
+      (!params.annotate && shotDuration > 1200);
     this.telemetry.recordEvent({
       tool: "hands_screenshot",
       mode: "observe",
       app: appName,
       window_id: shot.window_id ?? params.window_id,
-      summary: `${shot.width}x${shot.height}${params.annotate ? ` · SoM ${shot.marks?.length ?? 0} marks` : ""}`,
-      duration_ms: Date.now() - start,
+      summary: `${shot.width}x${shot.height}${params.annotate ? ` · SoM ${shot.marks?.length ?? 0} marks` : ""}${shot.capture_backend === "screencapture" ? " [cli-fallback]" : ""}`,
+      duration_ms: shotDuration,
       ok: true,
+      anomalies: captureDegraded ? ["capture_degraded"] : undefined,
+      meta: {
+        ...(shot.capture_backend ? { capture_backend: shot.capture_backend } : {}),
+        ...(shot.sck_timed_out ? { sck_timed_out: true } : {}),
+      },
     });
 
     return { shot, snapshot_id: snapshotId };
@@ -1463,11 +1517,23 @@ export class HandsEngine {
             duration_ms: Date.now() - stepStart,
             error: handsErr.toJSON(),
           });
+          const totalDuration = Date.now() - batchStart;
+          this.telemetry.audit.record({
+            source: "batch",
+            tool: "hands_batch",
+            mode: "foreground",
+            app: activeApp,
+            window_id: activeWindowId,
+            duration_ms: totalDuration,
+            ok: false,
+            error_code: String(handsErr.code),
+            summary: `Failed at step ${i + 1}/${params.steps.length} (${step.action}): ${handsErr.message.slice(0, 140)}`,
+          });
           return {
             ok: false,
             completed_steps: i,
             total_steps: params.steps.length,
-            total_duration_ms: Date.now() - batchStart,
+            total_duration_ms: totalDuration,
             aborted_reason: `${handsErr.code}: ${handsErr.message}`,
             steps: reports,
             final_snapshot_id: latestSnapshotId,
@@ -1487,11 +1553,23 @@ export class HandsEngine {
         latestSnapshotId = finalObserve.snapshot_id;
       }
 
+      const totalDuration = Date.now() - batchStart;
+      this.telemetry.audit.record({
+        source: "batch",
+        tool: "hands_batch",
+        mode: "foreground",
+        app: activeApp,
+        window_id: activeWindowId,
+        duration_ms: totalDuration,
+        ok: true,
+        summary: `Completed ${params.steps.length}/${params.steps.length} steps`,
+      });
+
       return {
         ok: true,
         completed_steps: params.steps.length,
         total_steps: params.steps.length,
-        total_duration_ms: Date.now() - batchStart,
+        total_duration_ms: totalDuration,
         steps: reports,
         final_snapshot_id: latestSnapshotId,
         final_observe: finalObserve,

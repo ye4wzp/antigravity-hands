@@ -2,6 +2,9 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ identifier: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 enum AccessibilityEngine {
     private static let interactiveRoles: Set<String> = [
         "AXButton", "AXTextField", "AXTextArea", "AXSecureTextField",
@@ -291,6 +294,14 @@ enum AccessibilityEngine {
         var windowsRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
            let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty {
+            if winInfo.window_id > 0 {
+                for w in axWindows {
+                    var cgWid: CGWindowID = 0
+                    if _AXUIElementGetWindow(w, &cgWid) == .success, Int(cgWid) == winInfo.window_id {
+                        return w
+                    }
+                }
+            }
             if !winInfo.title.isEmpty {
                 if let match = axWindows.first(where: { stringAttr($0, kAXTitleAttribute) == winInfo.title }) {
                     return match

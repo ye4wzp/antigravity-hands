@@ -1,7 +1,20 @@
 import AppKit
+import Darwin
 import Foundation
 
 let DRIVER_VERSION = "0.8.1"
+
+func currentProcessRssMb() -> Double? {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+    let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+        }
+    }
+    guard kerr == KERN_SUCCESS else { return nil }
+    return (Double(info.resident_size) / (1024.0 * 1024.0) * 10.0).rounded() / 10.0
+}
 let outputQueue = DispatchQueue(label: "com.antigravity.hands.stdout")
 let jsonEncoder: JSONEncoder = {
     let enc = JSONEncoder()
@@ -93,7 +106,9 @@ func handleRequest(_ req: DriverRequest) {
                     "native_repeat",
                     "screencapturekit_in_memory"
                 ],
-                emergency_stopped: SafetyGuard.shared.isStopped()
+                emergency_stopped: SafetyGuard.shared.isStopped(),
+                rss_mb: currentProcessRssMb(),
+                sck_circuit_open: CaptureAndOCR.isSckCircuitOpen()
             )
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
@@ -219,7 +234,9 @@ func handleRequest(_ req: DriverRequest) {
             writeJSONLine(DriverSuccessEnvelope(id: req.id, result: res))
 
         case "type_text":
-            let text = p["text"]?.stringValue ?? ""
+            guard let text = p["text"]?.stringValue else {
+                throw DriverError.internalError("type_text requires string text")
+            }
             let bgTarget = try InputEngine.resolveBackgroundTarget(
                 background: p["background"]?.boolValue ?? false,
                 pid: p["pid"]?.intValue,
@@ -344,6 +361,27 @@ sigusr1Source.setEventHandler {
     HudOverlayController.shared.hide()
 }
 sigusr1Source.resume()
+
+// Clean up PID file, HUD, and modifiers cleanly when terminated by SIGTERM/SIGINT.
+signal(SIGTERM, SIG_IGN)
+let sigtermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+sigtermSource.setEventHandler {
+    cleanupPidFile()
+    InputEngine.releaseAllModifiers()
+    HudOverlayController.shared.hide()
+    NSApp.terminate(nil)
+}
+sigtermSource.resume()
+
+signal(SIGINT, SIG_IGN)
+let sigintSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+sigintSource.setEventHandler {
+    cleanupPidFile()
+    InputEngine.releaseAllModifiers()
+    HudOverlayController.shared.hide()
+    NSApp.terminate(nil)
+}
+sigintSource.resume()
 
 let stdinQueue = DispatchQueue(label: "com.antigravity.hands.stdin")
 stdinQueue.async {

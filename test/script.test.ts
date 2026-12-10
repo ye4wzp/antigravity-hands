@@ -311,4 +311,162 @@ describe("HandsScriptRunner (Codex-style persistent JS sandbox)", () => {
     assert.ok(hudShows.length >= 5);
     assert.ok(hudShows.every((h) => h.params?.allow_mouse_yield === false));
   });
+
+  it("supports object-style & two-arg overloads across windows/focus/observe/screenshot/click/type/key/scroll/drag without silent no-ops", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const driver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.8.1",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["ax_tree", "background_ax", "background_pid_input", "background_window_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "list_windows") {
+          return { windows: [], frontmost_app: "Google Chrome" } as T;
+        }
+        if (method === "focus_app") {
+          return {
+            ok: true,
+            app: String(params?.app ?? "Google Chrome"),
+            pid: 508,
+            window_id: Number(params?.window_id ?? 352),
+            title: "Suno",
+            bounds: { x: 0, y: 53, width: 1496, height: 871 },
+            is_frontmost: true,
+          } as T;
+        }
+        if (method === "capture_focus_state") {
+          return { pid: 508, app: "Google Chrome", window_id: 352 } as T;
+        }
+        if (method === "ocr") {
+          return {
+            app: "Google Chrome",
+            window_id: Number(params?.window_id ?? 352),
+            lines: [
+              {
+                text: "确认",
+                confidence: 0.99,
+                bounds: { x: 200, y: 200, width: 60, height: 24 },
+                center: { x: 230, y: 212 },
+              },
+            ],
+          } as T;
+        }
+        if (method === "screenshot") {
+          return {
+            mime_type: "image/jpeg",
+            data_base64: Buffer.from("fake").toString("base64"),
+            width: 1024,
+            height: 596,
+            logical_bounds: { x: 0, y: 53, width: 1496, height: 871 },
+            scale_x: 1,
+            scale_y: 1,
+            app: "Google Chrome",
+            window_id: Number(params?.window_id ?? 352),
+          } as T;
+        }
+        return { ok: true, delivery: params?.background ? "background_window_pid" : "foreground" } as T;
+      },
+      async close() {},
+    };
+
+    const safety = new SafetyPolicyEngine();
+    const engine = new HandsEngine(driver, new SnapshotStore(), safety);
+    const runner = new HandsScriptRunner(driver, engine, safety);
+
+    const res = await runner.run({
+      show_hud: false,
+      code: `
+        await hands.windows({ include_minimized: false });
+        await hands.focus("Google Chrome", { window_id: 352 });
+        await hands.observe("Google Chrome", { window_id: 352, mode: "ocr" });
+        await hands.screenshot("Google Chrome", { window_id: 352, annotate: false });
+        await hands.click(120, 340, { app: "Google Chrome", window_id: 352 });
+        await hands.type({ app: "Google Chrome", window_id: 352, text: "OXIAPI 盯价告警", method: "clipboard", prefer_background: false });
+        await hands.key({ app: "Google Chrome", window_id: 352, keys: ["cmd", "t"], prefer_background: false });
+        await hands.key("cmd+a", { app: "Google Chrome", window_id: 352 });
+        await hands.scroll(700, 650, { app: "Google Chrome", window_id: 352, delta_y: -500, repeat: 8, delay_ms: 50 });
+        await hands.scroll({ app: "Google Chrome", window_id: 352, x: 700, y: 500, delta_y: -550, repeat: 2 });
+        await hands.scroll({ app: "Google Chrome", window_id: 352, x: 650, y: 550, direction: "down", amount: 12 });
+        await hands.drag({ x1: 10, y1: 20, x2: 30, y2: 40, duration_ms: 150 });
+        return "all_ok";
+      `,
+    });
+
+    assert.equal(res.ok, true, res.error?.message);
+    assert.equal(res.value, "all_ok");
+
+    const winCall = calls.find((c) => c.method === "list_windows");
+    assert.equal(winCall?.params?.include_minimized, false);
+
+    const focusCall = calls.find((c) => c.method === "focus_app");
+    assert.equal(focusCall?.params?.app, "Google Chrome");
+    assert.equal(focusCall?.params?.window_id, 352);
+
+    const ocrCall = calls.find((c) => c.method === "ocr");
+    assert.equal(ocrCall?.params?.window_id, 352);
+
+    const shotCall = calls.find((c) => c.method === "screenshot");
+    assert.equal(shotCall?.params?.window_id, 352);
+    assert.equal(shotCall?.params?.annotate, false);
+
+    const clickCall = calls.find((c) => c.method === "click");
+    assert.equal(clickCall?.params?.x, 120);
+    assert.equal(clickCall?.params?.y, 340);
+
+    const typeCall = calls.find((c) => c.method === "type_text");
+    assert.equal(typeCall?.params?.text, "OXIAPI 盯价告警");
+    assert.equal(typeCall?.params?.method, "clipboard");
+
+    const hotkeyCalls = calls.filter((c) => c.method === "hotkey");
+    assert.equal(hotkeyCalls.length, 2);
+    assert.deepEqual(hotkeyCalls[0]?.params?.keys, ["cmd", "t"]);
+    assert.deepEqual(hotkeyCalls[1]?.params?.keys, ["cmd", "a"]);
+
+    const scrollCalls = calls.filter((c) => c.method === "scroll");
+    assert.equal(scrollCalls.length, 3);
+    assert.equal(scrollCalls[0]?.params?.delta_y, -500);
+    assert.equal(scrollCalls[0]?.params?.repeat, 8);
+    assert.equal(scrollCalls[0]?.params?.window_id, 352);
+    assert.equal(scrollCalls[1]?.params?.x, 700);
+    assert.equal(scrollCalls[1]?.params?.delta_y, -550);
+    assert.equal(scrollCalls[1]?.params?.repeat, 2);
+    assert.equal(scrollCalls[2]?.params?.delta_y, -120);
+    assert.equal(scrollCalls[2]?.params?.repeat, 12);
+
+    const dragCall = calls.find((c) => c.method === "drag");
+    assert.equal(dragCall?.params?.x1, 10);
+    assert.equal(dragCall?.params?.y2, 40);
+    assert.equal(dragCall?.params?.duration_ms, 150);
+
+    // Invalid calls must fail loudly instead of silently typing "" or scrolling NaN
+    const badType = await runner.run({
+      show_hud: false,
+      code: `await hands.type({ app: "Google Chrome" });`,
+    });
+    assert.equal(badType.ok, false);
+    assert.equal(badType.error?.code, "internal_error");
+
+    const badKey = await runner.run({
+      show_hud: false,
+      code: `await hands.key({ app: "Google Chrome" });`,
+    });
+    assert.equal(badKey.ok, false);
+    assert.equal(badKey.error?.code, "internal_error");
+
+    const badScroll = await runner.run({
+      show_hud: false,
+      code: `await hands.scroll({ delta_y: -200 });`,
+    });
+    assert.equal(badScroll.ok, false);
+    assert.equal(badScroll.error?.code, "internal_error");
+  });
 });

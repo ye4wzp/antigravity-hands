@@ -14,6 +14,7 @@ enum CaptureAndOCR {
         let app: String?
         let windowId: Int?
         let backend: String
+        let sckTimedOut: Bool
     }
 
     /// Captures a window or screen using in-memory Apple ScreenCaptureKit (zero disk IO, ~5x faster),
@@ -41,7 +42,8 @@ enum CaptureAndOCR {
         }
 
         // Fast path: in-memory ScreenCaptureKit (macOS 14+), GPU-downscaled directly when maxWidth > 0
-        if let scImage = captureViaScreenCaptureKit(windowId: targetWid, logicalBounds: logicalBounds, maxWidth: maxWidth) {
+        let sckAttempt = captureViaScreenCaptureKit(windowId: targetWid, logicalBounds: logicalBounds, maxWidth: maxWidth)
+        if let scImage = sckAttempt.image {
             if let wid = targetWid, wid > 0, isBlankOrBlackImage(scImage) {
                 let label = targetApp ?? "target app"
                 throw DriverError.windowNotVisible(
@@ -56,7 +58,8 @@ enum CaptureAndOCR {
                 logicalBounds: logicalBounds,
                 app: targetApp,
                 windowId: targetWid,
-                backend: "screencapturekit"
+                backend: "screencapturekit",
+                sckTimedOut: false
             )
         }
 
@@ -108,7 +111,8 @@ enum CaptureAndOCR {
             logicalBounds: logicalBounds,
             app: targetApp,
             windowId: targetWid,
-            backend: "screencapture"
+            backend: "screencapture",
+            sckTimedOut: sckAttempt.timedOut
         )
     }
 
@@ -139,8 +143,39 @@ enum CaptureAndOCR {
         return max(1.0, NSScreen.screens.first?.backingScaleFactor ?? 2.0)
     }
 
-    private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO, maxWidth: Int = 0) -> CGImage? {
-        guard #available(macOS 14.0, *) else { return nil }
+    private static let sckStateLock = NSLock()
+    private static var sckConsecutiveTimeouts = 0
+    private static var sckSkipUntil: Date = .distantPast
+
+    private static func shouldSkipScreenCaptureKit() -> Bool {
+        sckStateLock.lock()
+        defer { sckStateLock.unlock() }
+        return Date() < sckSkipUntil
+    }
+
+    private static func recordSckOutcome(succeeded: Bool, timedOut: Bool) {
+        sckStateLock.lock()
+        defer { sckStateLock.unlock() }
+        if succeeded {
+            sckConsecutiveTimeouts = 0
+            sckSkipUntil = .distantPast
+        } else if timedOut {
+            sckConsecutiveTimeouts += 1
+            if sckConsecutiveTimeouts >= 2 {
+                // Back off briefly if ScreenCaptureKit/replayd stalls repeatedly so capture
+                // falls through to /usr/sbin/screencapture in ~250ms instead of blocking 1.8s every frame.
+                sckSkipUntil = Date().addingTimeInterval(30.0)
+            }
+        }
+    }
+
+    static func isSckCircuitOpen() -> Bool {
+        shouldSkipScreenCaptureKit()
+    }
+
+    private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO, maxWidth: Int = 0) -> (image: CGImage?, timedOut: Bool) {
+        guard #available(macOS 14.0, *) else { return (nil, false) }
+        if shouldSkipScreenCaptureKit() { return (nil, true) }
 
         final class Box: @unchecked Sendable {
             var image: CGImage?
@@ -148,11 +183,13 @@ enum CaptureAndOCR {
         let box = Box()
         let sem = DispatchSemaphore(value: 0)
 
-        Task.detached {
+        let task = Task.detached {
             defer { sem.signal() }
             do {
+                if Task.isCancelled { return }
                 // Fast query skips desktop wallpaper/icon layers and off-Space windows first.
                 var content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                if Task.isCancelled { return }
                 let filter: SCContentFilter
                 var targetWidth: Int
                 var targetHeight: Int
@@ -161,6 +198,7 @@ enum CaptureAndOCR {
                     var scWin = content.windows.first(where: { Int($0.windowID) == wid })
                     if scWin == nil {
                         content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+                        if Task.isCancelled { return }
                         scWin = content.windows.first(where: { Int($0.windowID) == wid })
                     }
                     guard let matchedWin = scWin else {
@@ -195,14 +233,21 @@ enum CaptureAndOCR {
                     cfg.ignoreShadowsSingleWindow = true
                 }
 
+                if Task.isCancelled { return }
                 box.image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
             } catch {
                 // Fall back silently to screencapture CLI
             }
         }
 
-        _ = sem.wait(timeout: .now() + 1.8)
-        return box.image
+        let waitResult = sem.wait(timeout: .now() + 1.8)
+        if waitResult == .timedOut {
+            task.cancel()
+            recordSckOutcome(succeeded: false, timedOut: true)
+            return (nil, true)
+        }
+        recordSckOutcome(succeeded: box.image != nil, timedOut: false)
+        return (box.image, false)
     }
 
     private static func encodeImage(_ image: CGImage, isJpeg: Bool, quality: Double = 0.80) -> Data? {
@@ -265,7 +310,9 @@ enum CaptureAndOCR {
                 scale_y: scaleY,
                 app: cap.app,
                 window_id: cap.windowId,
-                marks: marks
+                marks: marks,
+                capture_backend: cap.backend,
+                sck_timed_out: cap.sckTimedOut
             )
         }
     }
@@ -277,7 +324,13 @@ enum CaptureAndOCR {
     ) throws -> OcrResultDTO {
         let cap = try captureRaw(app: app, windowId: windowId)
         let lines = try recognizeText(cgImage: cap.cgImage, logicalBounds: cap.logicalBounds, languages: languages)
-        return OcrResultDTO(app: cap.app, window_id: cap.windowId, lines: lines)
+        return OcrResultDTO(
+            app: cap.app,
+            window_id: cap.windowId,
+            lines: lines,
+            capture_backend: cap.backend,
+            sck_timed_out: cap.sckTimedOut
+        )
     }
 
     private static func recognizeText(

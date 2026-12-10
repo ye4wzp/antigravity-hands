@@ -6,6 +6,11 @@ import {
   downloadPrebuiltDriver,
   installExecutableFile,
 } from "../driver/downloader.js";
+import {
+  AuditLogger,
+  formatAuditOneLiner,
+  formatAuditReport,
+} from "../diagnostics/audit.js";
 import { StdioDriverClient } from "../driver/client.js";
 import type { DriverHealth } from "../types.js";
 
@@ -153,7 +158,7 @@ export function uninstallPlugin(options: { scope: InstallScope; cwd?: string }):
   return { targetDir, removed: true };
 }
 
-export async function runDoctor(): Promise<number> {
+export async function runDoctor(options?: { showReport?: boolean }): Promise<number> {
   const driverLoc = locateDriverBinary();
   const globalDir = getPluginTargetDir("global");
   const workspaceDir = getPluginTargetDir("workspace");
@@ -186,14 +191,27 @@ export async function runDoctor(): Promise<number> {
   const client = new StdioDriverClient({
     binaryPath: effectiveDriver,
     defaultTimeoutMs: 5000,
+    instanceTag: "doctor",
   });
   try {
     const health = await client.call<DriverHealth>("health");
-    console.log(`Driver version:   ${health.driver} v${health.version} (OS ${health.os_version})`);
+    console.log(
+      `Driver version:   ${health.driver} v${health.version} (OS ${health.os_version})${typeof health.rss_mb === "number" ? ` · RSS ${health.rss_mb} MB` : ""}`
+    );
     console.log(`Capabilities:     ${health.capabilities.join(", ")}`);
     console.log(`Accessibility:    ${health.permissions.accessibility ? "GRANTED" : "MISSING"}`);
     console.log(`Screen Recording: ${health.permissions.screen_recording ? "GRANTED" : "MISSING"}`);
     console.log(`Emergency Stop:   ${health.emergency_stopped ? "ACTIVE (call reset_stop)" : "clear"}`);
+    if (health.sck_circuit_open) {
+      console.log("SCK Status:       CIRCUIT OPEN (temporarily falling back to CLI screencapture)");
+    }
+
+    const audit = new AuditLogger({ enabled: true });
+    const summary = audit.summarize({ hours: 24 });
+    console.log(`Recent 24h:       ${formatAuditOneLiner(summary).replace(/^recent_24h:\s*/i, "")}`);
+    if (options?.showReport) {
+      console.log("\n" + formatAuditReport(summary));
+    }
 
     if (!health.permissions.accessibility || !health.permissions.screen_recording) {
       if (process.platform === "darwin") {

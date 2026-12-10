@@ -82,7 +82,7 @@ export async function runHook(eventName: string): Promise<void> {
     if (signaled === 0) {
       const located = locateDriverBinary();
       if (located.resolvedPath) {
-        const client = new StdioDriverClient({ defaultTimeoutMs: 1500 });
+        const client = new StdioDriverClient({ defaultTimeoutMs: 1500, instanceTag: "hook" });
         try {
           await client.call("release_keys").catch(() => undefined);
         } finally {

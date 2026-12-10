@@ -18,6 +18,8 @@ import {
 import { HandsScriptRunner, formatScriptResultCompact } from "../engine/script.js";
 import { SnapshotStore } from "../engine/snapshot.js";
 import { SafetyPolicyEngine, loadSafetyConfig } from "../safety/policy.js";
+import { formatAuditOneLiner } from "../diagnostics/audit.js";
+import { StdioDriverClient } from "../driver/client.js";
 import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
@@ -284,14 +286,15 @@ const TOOL_DEFINITIONS: ToolDef[] = [
   {
     name: "hands_script",
     description:
-      "Codex-style persistent async JavaScript sandbox for fast multi-step desktop workflows with loops & conditionals (if/for/while). Exposes `hands` (windows, focus, observe, screenshot, click, doubleClick, rightClick, type, key, scroll, drag, wait, waitFor), persistent `state` object across calls, and `log(...)`. Enforces all safety policies, HUD glow, and Esc emergency stop.",
+      "Codex-style persistent async JavaScript sandbox for fast multi-step desktop workflows with loops & conditionals (if/for/while). Exposes `hands` (windows, focus, observe, screenshot, click, doubleClick, rightClick, type, key, scroll, drag, wait, waitFor — all accept both positional and object-style options), persistent `state` across calls, and `log(...)`. `observe()` returns `{ lines, items, text, find(), findItem(), findBelow(), findNear(), isNearBottom() }`. Enforces all safety policies, HUD glow, and Esc emergency stop.",
     inputSchema: {
       type: "object",
       required: ["code"],
       properties: {
         code: {
           type: "string",
-          description: "Async JavaScript body (supports await & return). Example: `await hands.focus('WPS Office'); await hands.key('pagedown', { repeat: 29 }); return await hands.observe('WPS Office');`",
+          description:
+            "Async JavaScript body (supports await & return). All hands.* methods accept positional or object params: `hands.focus('App', { window_id })`, `hands.observe({ app, window_id, mode })`, `hands.type('txt', opts) | hands.type({ text, ... })`, `hands.key('enter' | ['cmd','t'], opts) | hands.key({ key|keys, ... })`, `hands.scroll(x, y, -300, opts) | hands.scroll({ x, y, delta_y, repeat, ... })`.",
         },
         reset: { type: "boolean", description: "Clear persistent `state` before running (default false)." },
         timeout_ms: { type: "number", description: "Execution timeout in ms (default 30000, max 120000)." },
@@ -326,6 +329,20 @@ export class HandsMcpServer {
       this.safety,
       this.telemetry
     );
+    if (this.driver instanceof StdioDriverClient) {
+      this.driver.setUnexpectedExitHandler((info) => {
+        this.telemetry.audit.record({
+          source: "driver",
+          tool: "driver_process",
+          mode: "system",
+          ok: false,
+          severity: "error",
+          error_code: "driver_unavailable",
+          anomalies: ["driver_exit"],
+          summary: `Native driver (${info.instanceTag}) exited unexpectedly (code=${info.code}, signal=${info.signal})${info.stderrTail.length ? `: ${info.stderrTail.slice(-2).join(" | ")}` : ""}`,
+        });
+      });
+    }
   }
 
   public async handleRequest(req: JsonRpcRequest): Promise<unknown> {
@@ -382,14 +399,19 @@ export class HandsMcpServer {
           }
           const h = await this.driver.call<DriverHealth>("health");
           this.engine.setDriverCapabilities(h.capabilities ?? []);
-          this.telemetry.updateDriverInfo(h);
-          const summary = [
-            `driver: ${h.driver} v${h.version} (${h.os}/${h.arch} ${h.os_version})`,
+          this.telemetry.updateDriverInfo(h, "mcp");
+          const audit24h = this.telemetry.audit.summarize({ hours: 24 });
+          const summaryLines = [
+            `driver: ${h.driver} v${h.version} (${h.os}/${h.arch} ${h.os_version})${typeof h.rss_mb === "number" ? ` · rss=${h.rss_mb}MB` : ""}`,
             `permissions: accessibility=${h.permissions.accessibility} screen_recording=${h.permissions.screen_recording}`,
             `emergency_stopped: ${h.emergency_stopped || this.telemetry.isEmergencyStopRequested()}`,
             `capabilities: ${h.capabilities.join(", ")}`,
-          ].join("\n");
-          return this.textResult(summary);
+            formatAuditOneLiner(audit24h),
+          ];
+          if (h.sck_circuit_open) {
+            summaryLines.push("warning: ScreenCaptureKit circuit breaker active (temporarily using CLI fallback)");
+          }
+          return this.textResult(summaryLines.join("\n"));
         }
 
         case "hands_list_windows": {
@@ -651,20 +673,25 @@ export class HandsMcpServer {
               code: "internal_error",
               message: err instanceof Error ? err.message : String(err),
             };
-      if (
-        payload.code === "policy_blocked" ||
-        payload.code === "secure_field_refused" ||
+      const errMode =
         payload.code === "emergency_stop"
-      ) {
-        this.telemetry.recordEvent({
-          tool: name,
-          mode: payload.code === "emergency_stop" ? "system" : "blocked",
-          app: typeof args.app === "string" ? args.app : undefined,
-          summary: `${payload.code}: ${payload.message.slice(0, 140)}`,
-          ok: false,
-          error_code: payload.code,
-        });
-      }
+          ? "system"
+          : payload.code === "policy_blocked" || payload.code === "secure_field_refused"
+            ? "blocked"
+            : name === "hands_script"
+              ? "script"
+              : name === "hands_observe" || name === "hands_screenshot"
+                ? "observe"
+                : "foreground";
+      this.telemetry.recordEvent({
+        tool: name,
+        mode: errMode,
+        app: typeof args.app === "string" ? args.app : undefined,
+        window_id: typeof args.window_id === "number" ? args.window_id : undefined,
+        summary: `${payload.code}: ${payload.message.slice(0, 140)}`,
+        ok: false,
+        error_code: payload.code,
+      });
       return {
         content: [{ type: "text", text: JSON.stringify({ error: payload }) }],
         isError: true,

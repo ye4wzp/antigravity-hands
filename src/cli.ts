@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { AuditLogger, formatAuditReport } from "./diagnostics/audit.js";
 import { StdioDriverClient } from "./driver/client.js";
 import { runHook } from "./hooks/runner.js";
 import { installPlugin, runDoctor, uninstallPlugin, type InstallScope } from "./installer/index.js";
@@ -18,7 +19,9 @@ Usage:
                                                  Install as Antigravity plugin
   antigravity-hands uninstall [--workspace | --scope global|workspace]
                                                  Remove Antigravity plugin
-  antigravity-hands doctor                       Verify driver & OS permissions
+  antigravity-hands doctor [--report]            Verify driver, OS permissions & recent health
+  antigravity-hands report [--hours <n> | --days <n>] [--json]
+                                                 Show runtime audit & anomaly report
   antigravity-hands hook <stop|post-tool-use>    Run Antigravity lifecycle hook
   antigravity-hands --version                    Show version
 `);
@@ -50,7 +53,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "mcp") {
-    const driver = new StdioDriverClient();
+    const driver = new StdioDriverClient({ instanceTag: "mcp" });
     const server = new HandsMcpServer(driver);
     const transport = new McpStdioTransport(
       process.stdin,
@@ -117,8 +120,30 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "doctor") {
-    const code = await runDoctor();
+    const showReport = args.includes("--report");
+    const code = await runDoctor({ showReport });
     process.exitCode = code;
+    return;
+  }
+
+  if (cmd === "report") {
+    const hoursIdx = args.indexOf("--hours");
+    const daysIdx = args.indexOf("--days");
+    let hours = 24;
+    if (daysIdx !== -1 && args[daysIdx + 1]) {
+      const parsed = Number.parseFloat(args[daysIdx + 1]!);
+      if (Number.isFinite(parsed) && parsed > 0) hours = Math.round(parsed * 24);
+    } else if (hoursIdx !== -1 && args[hoursIdx + 1]) {
+      const parsed = Number.parseFloat(args[hoursIdx + 1]!);
+      if (Number.isFinite(parsed) && parsed > 0) hours = Math.round(parsed);
+    }
+    const logger = new AuditLogger({ enabled: true });
+    const summary = logger.summarize({ hours });
+    if (args.includes("--json")) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      console.log(formatAuditReport(summary));
+    }
     return;
   }
 

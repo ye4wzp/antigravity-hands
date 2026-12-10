@@ -492,6 +492,10 @@ enum InputEngine {
 
         for i in 0..<count {
             try SafetyGuard.shared.checkNotStopped()
+            if code == 53 {
+                // Prevent the driver's own Escape keystroke from tripping the global Esc emergency-stop monitor.
+                SafetyGuard.shared.markSyntheticEscape(suppressDuration: 0.25)
+            }
             if let bg = backgroundTarget {
                 // Embed modifiers directly in keyDown/keyUp flags on postToPid.
                 // Never post discrete flagsChanged to the global HID tap from the background path,

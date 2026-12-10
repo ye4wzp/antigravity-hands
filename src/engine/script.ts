@@ -47,6 +47,22 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isPlainObject(val: unknown): val is Record<string, unknown> {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+const MODIFIER_CHORD_PREFIX_RE = /^(cmd|command|meta|super|ctrl|control|alt|option|shift)\+/i;
+
+function parseChordString(raw: string): string[] | null {
+  const trimmed = raw.trim();
+  if (!MODIFIER_CHORD_PREFIX_RE.test(trimmed)) return null;
+  const parts = trimmed
+    .split("+")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  return parts.length >= 2 ? parts : null;
+}
+
 /**
  * Codex `cua_repl`-inspired persistent JavaScript sandbox (`hands_script`).
  * Runs inside a restricted `node:vm` context (no `process`, `fs`, `require`, `fetch`,
@@ -106,6 +122,7 @@ export class HandsScriptRunner {
     let timedOut = false;
     let lastScreenshot: ScreenshotResult | undefined;
     let activeApp: string | undefined;
+    let activePid: number | undefined;
     let activeWindowId: number | undefined;
 
     this.telemetry.setActive(true, "hands_script starting");
@@ -161,17 +178,69 @@ export class HandsScriptRunner {
       ));
     };
 
+    const recordArgCoercion = (method: string, detail: string) => {
+      this.telemetry.audit.record(
+        {
+          source: "script",
+          tool: `hands.${method}`,
+          mode: "script",
+          app: activeApp,
+          window_id: activeWindowId,
+          ok: true,
+          severity: "warn",
+          anomalies: ["script_arg_coerced"],
+          summary: `Auto-coerced non-canonical hands.${method} args (${detail})`,
+        },
+        { throttleKey: `coerced:${method}:${detail}`, throttleMs: 10_000 }
+      );
+    };
+
+    const inheritTarget = (p: Record<string, unknown>): void => {
+      if (p.ref) return;
+      const appMatches = !p.app || (activeApp !== undefined && p.app === activeApp);
+      const winMatches =
+        p.window_id === undefined ||
+        (activeWindowId !== undefined && p.window_id === activeWindowId);
+      if (!p.app && activeApp) p.app = activeApp;
+      if (p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
+      if (p.pid === undefined && activePid !== undefined && appMatches && winMatches) {
+        p.pid = activePid;
+      }
+    };
+
     const normalizeClickArg = (
-      target: string | Record<string, unknown>,
+      target: string | number | Record<string, unknown>,
+      yOrOpts?: number | Record<string, unknown>,
+      extraOpts?: Record<string, unknown>,
       overrides?: Record<string, unknown>
     ): Record<string, unknown> => {
-      if (typeof target === "string") {
-        if (target.startsWith("@")) {
-          return { ref: target, ...overrides };
-        }
-        return { ocr_text: target, ...overrides };
+      if (typeof target === "number" && typeof yOrOpts === "number") {
+        return {
+          ...(isPlainObject(extraOpts) ? extraOpts : {}),
+          x: target,
+          y: yOrOpts,
+          ...overrides,
+        };
       }
-      const mapped = { ...target } as Record<string, unknown>;
+      if (typeof target === "string") {
+        const extra = isPlainObject(yOrOpts) ? yOrOpts : {};
+        if (target.startsWith("@")) {
+          return { ...extra, ref: target, ...overrides };
+        }
+        return { ...extra, ocr_text: target, ...overrides };
+      }
+      if (!isPlainObject(target)) {
+        throw new HandsError({
+          code: "element_not_found",
+          message:
+            'hands.click requires a @ref, OCR text, (x, y), or options object: hands.click("@e1", opts?) or hands.click({ x, y, ... }).',
+          retryable: false,
+        });
+      }
+      const mapped = {
+        ...target,
+        ...(isPlainObject(yOrOpts) ? yOrOpts : {}),
+      } as Record<string, unknown>;
       if (typeof mapped.ocr === "string" && !mapped.ocr_text) {
         mapped.ocr_text = mapped.ocr;
       }
@@ -179,22 +248,37 @@ export class HandsScriptRunner {
     };
 
     const handsApi = {
-      windows: async (app?: string): Promise<WindowInfo[]> => {
-        await guardOp(`windows(${app ?? ""})`, false);
-        const res = await this.driver.call<ListWindowsResult>("list_windows", {
-          app,
-          include_minimized: true,
-        });
+      windows: async (
+        appOrOpts?: string | { app?: string; include_minimized?: boolean }
+      ): Promise<WindowInfo[]> => {
+        const params =
+          typeof appOrOpts === "string"
+            ? { app: appOrOpts, include_minimized: true }
+            : isPlainObject(appOrOpts)
+              ? {
+                  app: typeof appOrOpts.app === "string" ? appOrOpts.app : undefined,
+                  include_minimized: appOrOpts.include_minimized !== false,
+                }
+              : { app: undefined, include_minimized: true };
+        await guardOp(`windows(${params.app ?? ""})`, false);
+        const res = await this.driver.call<ListWindowsResult>("list_windows", params);
         return res.windows;
       },
 
       focus: async (
-        target: string | { app?: string; pid?: number; window_id?: number; launch?: boolean }
+        target: string | { app?: string; pid?: number; window_id?: number; launch?: boolean },
+        extraOpts?: { pid?: number; window_id?: number; launch?: boolean }
       ): Promise<FocusAppResult> => {
-        const params = typeof target === "string" ? { app: target, launch: true } : target;
+        const params: { app?: string; pid?: number; window_id?: number; launch?: boolean } =
+          typeof target === "string"
+            ? { app: target, launch: true, ...(isPlainObject(extraOpts) ? extraOpts : {}) }
+            : {
+                ...(isPlainObject(target) ? target : {}),
+                ...(isPlainObject(extraOpts) ? extraOpts : {}),
+              };
         this.engine.assertCanMutate("focus");
         this.engine.assertAppAllowedWithRuntime(params.app);
-        await guardOp(`focus(${params.app ?? params.window_id ?? ""})`, true);
+        await guardOp(`focus(${params.app ?? params.window_id ?? params.pid ?? ""})`, true);
         const res = await this.driver.call<FocusAppResult>("focus_app", {
           app: params.app,
           pid: params.pid,
@@ -203,6 +287,7 @@ export class HandsScriptRunner {
         });
         if (res.bounds) this.activeHudBounds = res.bounds;
         if (res.app) activeApp = res.app;
+        if (typeof res.pid === "number" && res.pid > 0) activePid = res.pid;
         if (typeof res.window_id === "number" && res.window_id > 0) activeWindowId = res.window_id;
         return res;
       },
@@ -216,13 +301,41 @@ export class HandsScriptRunner {
               mode?: ObserveMode;
               include_ocr?: boolean;
               min_ax_nodes?: number;
-            }
+              max_depth?: number;
+              max_nodes?: number;
+              languages?: string[];
+            },
+        extraOpts?: {
+          window_id?: number;
+          mode?: ObserveMode;
+          include_ocr?: boolean;
+          min_ax_nodes?: number;
+          max_depth?: number;
+          max_nodes?: number;
+          languages?: string[];
+        }
       ) => {
         const params =
-          typeof target === "string" ? { app: target } : (target ?? {});
+          typeof target === "string"
+            ? { app: target, ...(isPlainObject(extraOpts) ? extraOpts : {}) }
+            : {
+                ...(isPlainObject(target) ? target : {}),
+                ...(isPlainObject(extraOpts) ? extraOpts : {}),
+              };
         await guardOp(`observe(${params.app ?? ""})`, false);
         const res = await this.engine.observe(params);
         if (res.window_bounds) this.activeHudBounds = res.window_bounds;
+        if (res.app && res.app !== activeApp) {
+          activePid = undefined;
+        }
+        if (
+          typeof res.window_id === "number" &&
+          res.window_id > 0 &&
+          activeWindowId !== undefined &&
+          res.window_id !== activeWindowId
+        ) {
+          activePid = undefined;
+        }
         if (res.app) activeApp = res.app;
         if (typeof res.window_id === "number" && res.window_id > 0) activeWindowId = res.window_id;
         const rawLines = res.compact.split("\n");
@@ -303,10 +416,21 @@ export class HandsScriptRunner {
               annotate?: boolean;
               max_width?: number;
               format?: "png" | "jpeg";
-            }
+            },
+        extraOpts?: {
+          window_id?: number;
+          annotate?: boolean;
+          max_width?: number;
+          format?: "png" | "jpeg";
+        }
       ) => {
         const params =
-          typeof target === "string" ? { app: target } : (target ?? {});
+          typeof target === "string"
+            ? { app: target, ...(isPlainObject(extraOpts) ? extraOpts : {}) }
+            : {
+                ...(isPlainObject(target) ? target : {}),
+                ...(isPlainObject(extraOpts) ? extraOpts : {}),
+              };
         await guardOp(`screenshot(${params.app ?? ""})`, false);
         const { shot, snapshot_id } = await this.engine.takeScreenshot(params);
         lastScreenshot = shot;
@@ -318,10 +442,13 @@ export class HandsScriptRunner {
         };
       },
 
-      click: async (target: string | Record<string, unknown>) => {
-        const p = normalizeClickArg(target);
-        if (!p.ref && !p.app && activeApp) p.app = activeApp;
-        if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
+      click: async (
+        target: string | number | Record<string, unknown>,
+        yOrOpts?: number | Record<string, unknown>,
+        extraOpts?: Record<string, unknown>
+      ) => {
+        const p = normalizeClickArg(target, yOrOpts, extraOpts);
+        inheritTarget(p);
         await guardOp(
           `click(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`,
           await allowMouseYieldFor(p as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
@@ -329,10 +456,13 @@ export class HandsScriptRunner {
         return this.engine.clickTarget(p);
       },
 
-      doubleClick: async (target: string | Record<string, unknown>) => {
-        const p = normalizeClickArg(target, { click_count: 2 });
-        if (!p.ref && !p.app && activeApp) p.app = activeApp;
-        if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
+      doubleClick: async (
+        target: string | number | Record<string, unknown>,
+        yOrOpts?: number | Record<string, unknown>,
+        extraOpts?: Record<string, unknown>
+      ) => {
+        const p = normalizeClickArg(target, yOrOpts, extraOpts, { click_count: 2 });
+        inheritTarget(p);
         await guardOp(
           `doubleClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`,
           await allowMouseYieldFor(p as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
@@ -340,10 +470,13 @@ export class HandsScriptRunner {
         return this.engine.clickTarget(p);
       },
 
-      rightClick: async (target: string | Record<string, unknown>) => {
-        const p = normalizeClickArg(target, { button: "right" });
-        if (!p.ref && !p.app && activeApp) p.app = activeApp;
-        if (!p.ref && p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
+      rightClick: async (
+        target: string | number | Record<string, unknown>,
+        yOrOpts?: number | Record<string, unknown>,
+        extraOpts?: Record<string, unknown>
+      ) => {
+        const p = normalizeClickArg(target, yOrOpts, extraOpts, { button: "right" });
+        inheritTarget(p);
         await guardOp(
           `rightClick(${String(p.ref ?? p.ocr_text ?? p.label ?? `${p.x},${p.y}`)})`,
           await allowMouseYieldFor(p as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
@@ -352,28 +485,67 @@ export class HandsScriptRunner {
       },
 
       type: async (
-        text: string,
+        textOrOpts: string | Record<string, unknown>,
         target?: string | Record<string, unknown>
       ) => {
-        const extra: Record<string, unknown> =
-          typeof target === "string"
-            ? { ref: target }
-            : { ...(target ?? {}) };
-        if (!extra.ref && !extra.app && activeApp) extra.app = activeApp;
-        if (!extra.ref && extra.window_id === undefined && activeWindowId !== undefined) {
-          extra.window_id = activeWindowId;
+        let text: unknown;
+        let extra: Record<string, unknown>;
+        if (isPlainObject(textOrOpts)) {
+          recordArgCoercion("type", "object-form { text, ... }");
+          const targetObj =
+            typeof target === "string"
+              ? { ref: target }
+              : isPlainObject(target)
+                ? target
+                : {};
+          extra = { ...textOrOpts, ...targetObj };
+          text = extra.text;
+        } else {
+          text = textOrOpts;
+          extra =
+            typeof target === "string"
+              ? { ref: target }
+              : isPlainObject(target)
+                ? { ...target }
+                : {};
         }
+        if (typeof text !== "string") {
+          throw new HandsError({
+            code: "internal_error",
+            message:
+              'hands.type requires a string text: hands.type("text", opts?) or hands.type({ text: "...", ... }).',
+            retryable: false,
+          });
+        }
+        inheritTarget(extra);
         await guardOp(
           `type(${text.length} chars)`,
-          await allowMouseYieldFor(extra as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string })
+          await allowMouseYieldFor(
+            extra as { prefer_background?: boolean; app?: string; window_id?: number; ref?: string },
+            "type"
+          )
         );
-        return this.engine.typeText({ text, ...extra });
+        return this.engine.typeText({ ...extra, text });
       },
 
       key: async (
-        keyOrChord: string | string[],
+        keyOrChordOrOpts:
+          | string
+          | string[]
+          | {
+              key?: string;
+              keys?: string[];
+              app?: string;
+              pid?: number;
+              window_id?: number;
+              modifiers?: string[];
+              repeat?: number;
+              delay_ms?: number;
+              prefer_background?: boolean;
+            },
         opts?: {
           app?: string;
+          pid?: number;
           window_id?: number;
           modifiers?: string[];
           repeat?: number;
@@ -381,95 +553,362 @@ export class HandsScriptRunner {
           prefer_background?: boolean;
         }
       ) => {
-        const isChord = Array.isArray(keyOrChord);
-        const desc = isChord ? keyOrChord.join("+") : keyOrChord;
-        const rep = opts?.repeat ?? 1;
-        const resolvedApp = opts?.app ?? activeApp;
-        const resolvedWin = opts?.window_id ?? activeWindowId;
+        let key: string | undefined;
+        let keys: string[] | undefined;
+        let mergedOpts: Record<string, unknown>;
+
+        if (isPlainObject(keyOrChordOrOpts)) {
+          recordArgCoercion("key", "object-form { key|keys, ... }");
+          mergedOpts = { ...keyOrChordOrOpts, ...(isPlainObject(opts) ? opts : {}) };
+          if (Array.isArray(mergedOpts.keys)) {
+            keys = Array.from(mergedOpts.keys).filter(
+              (k): k is string => typeof k === "string" && k.trim().length > 0
+            );
+          }
+          if (typeof mergedOpts.key === "string" && mergedOpts.key.trim().length > 0) {
+            const chord = !mergedOpts.modifiers ? parseChordString(mergedOpts.key) : null;
+            if (chord) {
+              keys = chord;
+            } else {
+              key = mergedOpts.key;
+            }
+          }
+        } else if (Array.isArray(keyOrChordOrOpts)) {
+          mergedOpts = isPlainObject(opts) ? { ...opts } : {};
+          keys = Array.from(keyOrChordOrOpts).filter(
+            (k): k is string => typeof k === "string" && k.trim().length > 0
+          );
+        } else if (typeof keyOrChordOrOpts === "string" && keyOrChordOrOpts.trim().length > 0) {
+          mergedOpts = isPlainObject(opts) ? { ...opts } : {};
+          const chord = !mergedOpts.modifiers ? parseChordString(keyOrChordOrOpts) : null;
+          if (chord) {
+            keys = chord;
+          } else {
+            key = keyOrChordOrOpts;
+          }
+        } else {
+          throw new HandsError({
+            code: "internal_error",
+            message:
+              'hands.key requires a key string or keys array: hands.key("enter", opts?), hands.key(["cmd", "t"], opts?), or hands.key({ key | keys, ... }).',
+            retryable: false,
+          });
+        }
+
+        if ((!keys || keys.length === 0) && !key) {
+          throw new HandsError({
+            code: "internal_error",
+            message:
+              'hands.key requires a non-empty `key` or `keys` array: hands.key("enter", opts?) or hands.key({ keys: ["cmd", "t"], ... }).',
+            retryable: false,
+          });
+        }
+
+        const desc = keys && keys.length > 0 ? keys.join("+") : (key ?? "");
+        const rep = typeof mergedOpts.repeat === "number" ? mergedOpts.repeat : 1;
+        const resolvedApp =
+          typeof mergedOpts.app === "string" ? mergedOpts.app : activeApp;
+        const resolvedWin =
+          typeof mergedOpts.window_id === "number" ? mergedOpts.window_id : activeWindowId;
+        const resolvedPid =
+          typeof mergedOpts.pid === "number"
+            ? mergedOpts.pid
+            : activePid !== undefined &&
+                (!resolvedApp || resolvedApp === activeApp) &&
+                (resolvedWin === undefined || resolvedWin === activeWindowId)
+              ? activePid
+              : undefined;
+        const preferBackground =
+          typeof mergedOpts.prefer_background === "boolean"
+            ? mergedOpts.prefer_background
+            : undefined;
         await guardOp(
           `key(${desc}${rep > 1 ? ` x${rep}` : ""})`,
-          await allowMouseYieldFor({
-            prefer_background: opts?.prefer_background,
-            app: resolvedApp,
-            window_id: resolvedWin,
-          })
+          await allowMouseYieldFor(
+            {
+              prefer_background: preferBackground,
+              app: resolvedApp,
+              window_id: resolvedWin,
+            },
+            "key"
+          )
         );
         return this.engine.pressKeyOrChord({
           app: resolvedApp,
+          pid: resolvedPid,
           window_id: resolvedWin,
-          key: isChord ? undefined : keyOrChord,
-          keys: isChord ? keyOrChord : undefined,
-          modifiers: opts?.modifiers,
-          repeat: opts?.repeat,
-          delay_ms: opts?.delay_ms,
-          prefer_background: opts?.prefer_background,
+          key: keys && keys.length > 0 ? undefined : key,
+          keys: keys && keys.length > 0 ? keys : undefined,
+          modifiers: Array.isArray(mergedOpts.modifiers)
+            ? Array.from(mergedOpts.modifiers).filter((m): m is string => typeof m === "string")
+            : undefined,
+          repeat: typeof mergedOpts.repeat === "number" ? mergedOpts.repeat : undefined,
+          delay_ms: typeof mergedOpts.delay_ms === "number" ? mergedOpts.delay_ms : undefined,
+          prefer_background: preferBackground,
         });
       },
 
       scroll: async (
-        x: number,
-        y: number,
-        deltaY = -120,
+        xOrOpts:
+          | number
+          | {
+              x: number;
+              y: number;
+              delta_x?: number;
+              delta_y?: number;
+              direction?: "up" | "down" | "left" | "right";
+              amount?: number;
+              app?: string;
+              pid?: number;
+              window_id?: number;
+              repeat?: number;
+              delay_ms?: number;
+              prefer_background?: boolean;
+            },
+        yArg?: number | Record<string, unknown>,
+        deltaYOrOpts?:
+          | number
+          | {
+              delta_x?: number;
+              delta_y?: number;
+              direction?: "up" | "down" | "left" | "right";
+              amount?: number;
+              app?: string;
+              pid?: number;
+              window_id?: number;
+              repeat?: number;
+              delay_ms?: number;
+              prefer_background?: boolean;
+            },
         opts?: {
           app?: string;
+          pid?: number;
           window_id?: number;
           delta_x?: number;
+          delta_y?: number;
+          direction?: "up" | "down" | "left" | "right";
+          amount?: number;
           repeat?: number;
           delay_ms?: number;
           prefer_background?: boolean;
         }
       ) => {
-        const rep = opts?.repeat ?? 1;
-        const resolvedApp = opts?.app ?? activeApp;
-        const resolvedWin = opts?.window_id ?? activeWindowId;
+        let merged: Record<string, unknown>;
+        let x: unknown;
+        let y: unknown;
+        let explicitDeltaY: unknown;
+
+        if (isPlainObject(xOrOpts)) {
+          recordArgCoercion(
+            "scroll",
+            typeof xOrOpts.direction === "string" ? "object-form direction/amount" : "object-form { x, y, ... }"
+          );
+          merged = { ...xOrOpts, ...(isPlainObject(yArg) ? yArg : {}) };
+          x = merged.x;
+          y = merged.y;
+          explicitDeltaY = merged.delta_y;
+        } else if (isPlainObject(deltaYOrOpts)) {
+          recordArgCoercion("scroll", "3-arg (x, y, opts)");
+          merged = { ...deltaYOrOpts, ...(isPlainObject(opts) ? opts : {}) };
+          x = xOrOpts;
+          y = yArg;
+          explicitDeltaY = merged.delta_y;
+        } else {
+          merged = isPlainObject(opts) ? { ...opts } : {};
+          x = xOrOpts;
+          y = yArg;
+          explicitDeltaY = deltaYOrOpts !== undefined ? deltaYOrOpts : merged.delta_y;
+        }
+
+        if (typeof x !== "number" || !Number.isFinite(x) || typeof y !== "number" || !Number.isFinite(y)) {
+          throw new HandsError({
+            code: "internal_error",
+            message:
+              "hands.scroll requires numeric x and y: hands.scroll(x, y, deltaY?, opts?) or hands.scroll({ x, y, delta_y?, repeat?, ... }).",
+            retryable: false,
+          });
+        }
+
+        let deltaX = typeof merged.delta_x === "number" && Number.isFinite(merged.delta_x) ? merged.delta_x : 0;
+        let deltaY =
+          typeof explicitDeltaY === "number" && Number.isFinite(explicitDeltaY)
+            ? explicitDeltaY
+            : undefined;
+        let rep =
+          typeof merged.repeat === "number" && Number.isFinite(merged.repeat)
+            ? merged.repeat
+            : undefined;
+
+        if (deltaY === undefined && typeof merged.direction === "string") {
+          const dir = merged.direction.toLowerCase();
+          const rawAmount =
+            typeof merged.amount === "number" && Number.isFinite(merged.amount) && merged.amount > 0
+              ? merged.amount
+              : 1;
+          const isPixelAmount = rawAmount > 30;
+          const stepMag = isPixelAmount ? Math.round(rawAmount) : 120;
+          if (!isPixelAmount && rep === undefined) {
+            rep = Math.max(1, Math.min(100, Math.round(rawAmount)));
+          }
+          if (dir === "up") {
+            deltaY = stepMag;
+          } else if (dir === "down") {
+            deltaY = -stepMag;
+          } else if (dir === "left") {
+            deltaY = 0;
+            deltaX = stepMag;
+          } else if (dir === "right") {
+            deltaY = 0;
+            deltaX = -stepMag;
+          }
+        }
+
+        const finalDeltaY = deltaY ?? -120;
+        const finalRep = rep ?? 1;
+        const resolvedApp =
+          typeof merged.app === "string" ? merged.app : activeApp;
+        const resolvedWin =
+          typeof merged.window_id === "number" ? merged.window_id : activeWindowId;
+        const resolvedPid =
+          typeof merged.pid === "number"
+            ? merged.pid
+            : activePid !== undefined &&
+                (!resolvedApp || resolvedApp === activeApp) &&
+                (resolvedWin === undefined || resolvedWin === activeWindowId)
+              ? activePid
+              : undefined;
+        const preferBackground =
+          typeof merged.prefer_background === "boolean"
+            ? merged.prefer_background
+            : undefined;
         await guardOp(
-          `scroll(${deltaY}${rep > 1 ? ` x${rep}` : ""})`,
+          `scroll(${finalDeltaY}${finalRep > 1 ? ` x${finalRep}` : ""})`,
           await allowMouseYieldFor({
-            prefer_background: opts?.prefer_background,
+            prefer_background: preferBackground,
             app: resolvedApp,
             window_id: resolvedWin,
           })
         );
         return this.engine.scrollTarget({
           app: resolvedApp,
+          pid: resolvedPid,
           window_id: resolvedWin,
           x,
           y,
-          delta_x: opts?.delta_x ?? 0,
-          delta_y: deltaY,
-          repeat: rep,
-          delay_ms: opts?.delay_ms ?? 35,
-          prefer_background: opts?.prefer_background,
+          delta_x: deltaX,
+          delta_y: finalDeltaY,
+          repeat: finalRep,
+          delay_ms: typeof merged.delay_ms === "number" ? merged.delay_ms : 35,
+          prefer_background: preferBackground,
         });
       },
 
       drag: async (
-        x1: number,
-        y1: number,
-        x2: number,
-        y2: number,
-        durationMs = 250,
-        opts?: { app?: string; window_id?: number; prefer_background?: boolean }
+        x1OrOpts:
+          | number
+          | {
+              x1: number;
+              y1: number;
+              x2: number;
+              y2: number;
+              duration_ms?: number;
+              app?: string;
+              pid?: number;
+              window_id?: number;
+              prefer_background?: boolean;
+            },
+        y1Arg?: number,
+        x2Arg?: number,
+        y2Arg?: number,
+        durationOrOpts?:
+          | number
+          | { app?: string; pid?: number; window_id?: number; duration_ms?: number; prefer_background?: boolean },
+        opts?: { app?: string; pid?: number; window_id?: number; prefer_background?: boolean }
       ) => {
-        const resolvedApp = opts?.app ?? activeApp;
-        const resolvedWin = opts?.window_id ?? activeWindowId;
+        let x1: unknown;
+        let y1: unknown;
+        let x2: unknown;
+        let y2: unknown;
+        let merged: Record<string, unknown>;
+        let durationMs = 250;
+
+        if (isPlainObject(x1OrOpts)) {
+          merged = { ...x1OrOpts };
+          x1 = merged.x1;
+          y1 = merged.y1;
+          x2 = merged.x2;
+          y2 = merged.y2;
+          if (typeof merged.duration_ms === "number" && Number.isFinite(merged.duration_ms)) {
+            durationMs = merged.duration_ms;
+          }
+        } else if (isPlainObject(durationOrOpts)) {
+          merged = { ...durationOrOpts, ...(isPlainObject(opts) ? opts : {}) };
+          x1 = x1OrOpts;
+          y1 = y1Arg;
+          x2 = x2Arg;
+          y2 = y2Arg;
+          if (typeof merged.duration_ms === "number" && Number.isFinite(merged.duration_ms)) {
+            durationMs = merged.duration_ms;
+          }
+        } else {
+          merged = isPlainObject(opts) ? { ...opts } : {};
+          x1 = x1OrOpts;
+          y1 = y1Arg;
+          x2 = x2Arg;
+          y2 = y2Arg;
+          if (typeof durationOrOpts === "number" && Number.isFinite(durationOrOpts)) {
+            durationMs = durationOrOpts;
+          }
+        }
+
+        if (
+          typeof x1 !== "number" || !Number.isFinite(x1) ||
+          typeof y1 !== "number" || !Number.isFinite(y1) ||
+          typeof x2 !== "number" || !Number.isFinite(x2) ||
+          typeof y2 !== "number" || !Number.isFinite(y2)
+        ) {
+          throw new HandsError({
+            code: "internal_error",
+            message:
+              "hands.drag requires numeric x1, y1, x2, y2: hands.drag(x1, y1, x2, y2, durationMs?, opts?) or hands.drag({ x1, y1, x2, y2, ... }).",
+            retryable: false,
+          });
+        }
+
+        const resolvedApp =
+          typeof merged.app === "string" ? merged.app : activeApp;
+        const resolvedWin =
+          typeof merged.window_id === "number" ? merged.window_id : activeWindowId;
+        const resolvedPid =
+          typeof merged.pid === "number"
+            ? merged.pid
+            : activePid !== undefined &&
+                (!resolvedApp || resolvedApp === activeApp) &&
+                (resolvedWin === undefined || resolvedWin === activeWindowId)
+              ? activePid
+              : undefined;
+        const preferBackground =
+          typeof merged.prefer_background === "boolean"
+            ? merged.prefer_background
+            : undefined;
         await guardOp(
           "drag",
           await allowMouseYieldFor({
-            prefer_background: opts?.prefer_background,
+            prefer_background: preferBackground,
             app: resolvedApp,
             window_id: resolvedWin,
           })
         );
         return this.engine.dragTarget({
           app: resolvedApp,
+          pid: resolvedPid,
           window_id: resolvedWin,
           x1,
           y1,
           x2,
           y2,
           duration_ms: durationMs,
-          prefer_background: opts?.prefer_background,
+          prefer_background: preferBackground,
         });
       },
 

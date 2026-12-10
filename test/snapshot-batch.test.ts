@@ -725,4 +725,71 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
     const keyCall = calls.find((c) => c.method === "press_key");
     assert.equal(keyCall?.params?.background, true);
   });
+
+  it("focuses the exact target window_id/pid when two processes share the same app name (dual Chrome guard)", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    let frontPid = 83234;
+    let frontWindowId = 10022;
+    let allowSwitch = false;
+
+    const dualChromeDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "capture_focus_state") {
+          return { pid: frontPid, app: "Google Chrome", window_id: frontWindowId } as T;
+        }
+        if (method === "focus_app") {
+          if (allowSwitch) {
+            frontPid = 508;
+            frontWindowId = 352;
+          }
+          return {
+            ok: true,
+            app: "Google Chrome",
+            pid: 508,
+            window_id: 352,
+            is_frontmost: true,
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const engine = new HandsEngine(dualChromeDriver, new SnapshotStore(), new SafetyPolicyEngine());
+
+    // Case 1: Another Chrome process (pid 83234, #10022) stays frontmost -> MUST abort with focus_mismatch
+    await assert.rejects(
+      () =>
+        engine.clickTarget({
+          app: "Google Chrome",
+          window_id: 352,
+          x: 200,
+          y: 300,
+          prefer_background: false,
+        }),
+      (err: unknown) => (err as { code?: string })?.code === "focus_mismatch"
+    );
+    assert.ok(
+      calls.some((c) => c.method === "focus_app" && c.params?.window_id === 352),
+      "must call focus_app when frontmost window_id differs even if app name matches"
+    );
+    assert.equal(
+      calls.some((c) => c.method === "click"),
+      false,
+      "must not click into the wrong Chrome process"
+    );
+
+    // Case 2: focus_app switches to pid 508 (#352) -> click succeeds
+    allowSwitch = true;
+    const res = await engine.clickTarget({
+      app: "Google Chrome",
+      window_id: 352,
+      x: 200,
+      y: 300,
+      prefer_background: false,
+    });
+    assert.equal(res.method, "synthetic_click");
+    assert.equal(calls.filter((c) => c.method === "click").length, 1);
+  });
 });

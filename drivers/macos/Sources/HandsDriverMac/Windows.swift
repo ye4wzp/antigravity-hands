@@ -388,7 +388,8 @@ enum WindowManager {
         }
 
         // Step 3: Wait briefly for window to appear on-screen
-        var fresh = waitForOnScreenWindow(pid: target.pid, app: target.app, timeout: 0.35)
+        let requestedWid = windowId ?? (target.window_id > 0 ? target.window_id : nil)
+        var fresh = waitForOnScreenWindow(pid: target.pid, app: target.app, windowId: requestedWid, timeout: 0.35)
 
         // Step 4: If still no on-screen window (e.g. closed main window like WPS / Finder / Safari),
         // reopen via bundle URL (equivalent to clicking the Dock icon)
@@ -396,12 +397,12 @@ enum WindowManager {
             if let bundleURL = running.bundleURL {
                 try? openViaLaunchServices(appName: target.app, bundleURL: bundleURL)
                 relaunched = true
-                fresh = waitForOnScreenWindow(pid: target.pid, app: target.app, timeout: 0.85)
+                fresh = waitForOnScreenWindow(pid: target.pid, app: target.app, windowId: nil, timeout: 0.85)
             }
             activateOnce()
         }
 
-        let finalWin = fresh ?? (try? resolveWindow(app: target.app, pid: target.pid, windowId: nil)) ?? target
+        let finalWin = fresh ?? (try? resolveWindow(app: target.app, pid: target.pid, windowId: requestedWid)) ?? (try? resolveWindow(app: target.app, pid: target.pid, windowId: nil)) ?? target
 
         // Step 5: Verify target app actually became frontmost (retry activation once if macOS lagged)
         var isFrontmost = waitForFrontmost(pid: finalWin.pid, timeout: 0.25)
@@ -435,11 +436,14 @@ enum WindowManager {
         return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid_t(pid)
     }
 
-    private static func waitForOnScreenWindow(pid: Int, app: String, timeout: TimeInterval) -> WindowInfoDTO? {
+    private static func waitForOnScreenWindow(pid: Int, app: String, windowId: Int? = nil, timeout: TimeInterval) -> WindowInfoDTO? {
         let queries = queryCandidates(for: app)
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let onScreen = listWindows(appFilter: nil, includeMinimized: false).windows
+            if let wid = windowId, let exact = onScreen.first(where: { $0.window_id == wid }) {
+                return exact
+            }
             let byPid = onScreen.filter { $0.pid == pid }
             if let best = bestWindow(in: byPid) { return best }
             let byName = onScreen.filter { matchesQuery(names: [$0.app.lowercased()], queries: queries, exact: true) }
@@ -466,11 +470,22 @@ enum WindowManager {
 
     static func captureFocusState() -> FocusStateDTO {
         let front = NSWorkspace.shared.frontmostApplication
+        let frontPid = front.map { Int($0.processIdentifier) }
+        var frontWindowId: Int? = nil
+        if let fpid = frontPid {
+            // CGWindowListCopyWindowInfo returns on-screen windows in front-to-back z-order;
+            // the first layer-0 visible window owned by frontmostApplication is the active window.
+            let onScreen = listWindows(appFilter: nil, includeMinimized: false).windows
+            if let topWin = onScreen.first(where: { $0.pid == fpid }) {
+                frontWindowId = topWin.window_id
+            }
+        }
         let loc = CGEvent(source: nil)?.location
         let cursor = loc.map { PointDTO(x: Double($0.x), y: Double($0.y)) }
         return FocusStateDTO(
-            pid: front.map { Int($0.processIdentifier) },
+            pid: frontPid,
             app: front?.localizedName,
+            window_id: frontWindowId,
             cursor: cursor
         )
     }
