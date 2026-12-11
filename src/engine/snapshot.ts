@@ -128,7 +128,8 @@ export class SnapshotStore {
       });
     }
 
-    if (Date.now() - snapshot.captured_at > maxAgeMs) {
+    const now = Date.now();
+    if (now - snapshot.captured_at > maxAgeMs) {
       throw new HandsError({
         code: "stale_snapshot",
         message: `Snapshot "${snapshot.snapshot_id}" is older than ${Math.round(maxAgeMs / 1000)}s. Refresh with hands_observe.`,
@@ -138,15 +139,54 @@ export class SnapshotStore {
 
     const normalizedRef = rawRef.startsWith("@") ? rawRef : `@${rawRef}`;
     const node = snapshot.nodes.find((n) => n.ref === normalizedRef);
-    if (!node) {
-      throw new HandsError({
-        code: "element_not_found",
-        message: `Element ref "${normalizedRef}" not found in snapshot "${snapshot.snapshot_id}" (${snapshot.nodes.length} nodes).`,
-        retryable: true,
-      });
+    if (node) {
+      return { snapshot, node };
     }
 
-    return { snapshot, node };
+    // When no explicit snapshot_id was pinned, scripts frequently pair `observe({ mode: "ax" })`
+    // and `observe({ mode: "ocr" })` (or `screenshot({ annotate: true })`) on the same window.
+    // If the latest snapshot contains no nodes in the requested ref namespace (`@e` vs `@m`),
+    // fall back to the newest unexpired snapshot of the same window (or app) that carries that
+    // modality — without resurrecting refs from superseded snapshots of the same modality.
+    if (!snapshotId) {
+      const refPrefix = normalizedRef.startsWith("@m")
+        ? "@m"
+        : normalizedRef.startsWith("@e")
+          ? "@e"
+          : null;
+      const latestHasSameNamespace =
+        refPrefix !== null && snapshot.nodes.some((n) => n.ref.startsWith(refPrefix));
+
+      if (refPrefix && !latestHasSameNamespace) {
+        for (let i = this.order.length - 2; i >= 0; i -= 1) {
+          const candId = this.order[i];
+          if (!candId) continue;
+          const cand = this.snapshots.get(candId);
+          if (!cand) continue;
+          if (now - cand.captured_at > maxAgeMs) continue;
+          const sameWindow =
+            snapshot.window_id !== undefined && cand.window_id !== undefined
+              ? snapshot.window_id === cand.window_id
+              : snapshot.app.toLowerCase() === cand.app.toLowerCase();
+          if (!sameWindow) continue;
+          if (!cand.nodes.some((n) => n.ref.startsWith(refPrefix))) continue;
+
+          const hit = cand.nodes.find((n) => n.ref === normalizedRef);
+          if (hit) {
+            return { snapshot: cand, node: hit };
+          }
+          // Stop at the newest snapshot of this modality so older superseded snapshots
+          // from previous page states are never resurrected.
+          break;
+        }
+      }
+    }
+
+    throw new HandsError({
+      code: "element_not_found",
+      message: `Element ref "${normalizedRef}" not found in snapshot "${snapshot.snapshot_id}" (${snapshot.nodes.length} nodes).`,
+      retryable: true,
+    });
   }
 
   public findSemantic(

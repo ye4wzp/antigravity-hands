@@ -9,7 +9,7 @@ import { SnapshotStore } from "../src/engine/snapshot.js";
 import { SafetyPolicyEngine } from "../src/safety/policy.js";
 import { HandsSidecarServer } from "../src/sidecar/server.js";
 import { TelemetryStore } from "../src/sidecar/telemetry.js";
-import type { IDriverClient } from "../src/types.js";
+import { HandsError, type IDriverClient } from "../src/types.js";
 
 function createMockDriver(): IDriverClient {
   const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64");
@@ -81,7 +81,11 @@ function createMockDriver(): IDriverClient {
 describe("Antigravity.app Hands Live Console Sidecar", () => {
   it("serves UI, enforces token auth, captures live frames, and halts hands_script via one-click Emergency Stop", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hands-sidecar-"));
-    const telemetry = new TelemetryStore({ dir: tmpDir, enabled: true });
+    const telemetry = new TelemetryStore({
+      dir: tmpDir,
+      auditDir: path.join(tmpDir, "logs"),
+      enabled: true,
+    });
     const mockDriver = createMockDriver();
     const sidecar = new HandsSidecarServer({
       port: 0,
@@ -249,7 +253,11 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
 
   it("streams live viewport frames automatically over SSE, deduplicates unchanged frames, and supports pause/pin via /api/live", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hands-live-"));
-    const telemetry = new TelemetryStore({ dir: tmpDir, enabled: true });
+    const telemetry = new TelemetryStore({
+      dir: tmpDir,
+      auditDir: path.join(tmpDir, "logs"),
+      enabled: true,
+    });
 
     // Produce distinct JPEGs for ticks 1 & 2, identical on tick 3 (deduplicated), then distinct on tick 4+
     let shotCalls = 0;
@@ -401,6 +409,102 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
       const callsAtPause = shotCalls;
       await new Promise((r) => setTimeout(r, 180));
       assert.ok(shotCalls <= callsAtPause + 1, "Paused live stream must not keep capturing frames");
+    } finally {
+      sseAbort.abort();
+      await sidecar.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back cleanly when Sidecar live stream hits 'No window found with window_id=...' without logging capture_error", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hands-stalewin-"));
+    const telemetry = new TelemetryStore({
+      dir: tmpDir,
+      auditDir: path.join(tmpDir, "logs"),
+      enabled: true,
+    });
+    // Seed state pointing at a closed window_id=314 (exact real-world Swift driver error message)
+    telemetry.recordEvent({
+      tool: "hands_focus_app",
+      mode: "foreground",
+      app: "Google Chrome",
+      window_id: 314,
+      summary: "Focused Chrome #314",
+      ok: true,
+    });
+
+    const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0xff, 0xd9]).toString("base64");
+    const requestedTargets: Array<{ app?: string; window_id?: number }> = [];
+    const staleWinDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        if (method === "screenshot") {
+          const app = typeof params?.app === "string" ? params.app : undefined;
+          const window_id = typeof params?.window_id === "number" ? params.window_id : undefined;
+          requestedTargets.push({ app, window_id });
+          if (window_id === 314) {
+            throw new HandsError({
+              code: "window_not_found",
+              message: "No window found with window_id=314",
+              retryable: true,
+            });
+          }
+          return {
+            app: app ?? "Google Chrome",
+            window_id: 999,
+            width: 960,
+            height: 600,
+            logical_bounds: { x: 0, y: 0, width: 1400, height: 860 },
+            mime_type: "image/jpeg",
+            data_base64: tinyJpeg,
+            marks: [],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const sidecar = new HandsSidecarServer({
+      port: 0,
+      token: "stale-token",
+      telemetry,
+      driverFactory: () => staleWinDriver,
+      writeServerInfo: false,
+      liveStream: true,
+      liveActiveIntervalMs: 55,
+      liveIdleIntervalMs: 65,
+    });
+
+    const sseAbort = new AbortController();
+    try {
+      const { url } = await sidecar.start();
+      const sseRes = await fetch(`${url}/api/events?token=stale-token`, {
+        signal: sseAbort.signal,
+      });
+      assert.equal(sseRes.status, 200);
+
+      // Wait for at least one fallback capture cycle
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline && !requestedTargets.some((t) => t.window_id === undefined)) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      assert.ok(
+        requestedTargets.some((t) => t.app === "Google Chrome" && t.window_id === 314),
+        "expected initial capture attempt against stale window_id=314"
+      );
+      assert.ok(
+        requestedTargets.some((t) => t.app === "Google Chrome" && t.window_id === undefined),
+        "expected automatic fallback to app-level screenshot(Google Chrome, undefined)"
+      );
+
+      const stateRes = (await (await fetch(`${url}/api/state`)).json()) as {
+        live_stream: { frames_streamed: number; last_error: string | null };
+        diagnostics: { anomaly_counts: Record<string, number> };
+      };
+      assert.ok(stateRes.live_stream.frames_streamed >= 1);
+      assert.equal(stateRes.live_stream.last_error, null);
+      assert.equal(stateRes.diagnostics.anomaly_counts.capture_error ?? 0, 0);
     } finally {
       sseAbort.abort();
       await sidecar.stop();

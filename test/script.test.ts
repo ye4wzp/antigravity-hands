@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import { HandsEngine } from "../src/engine/batch.js";
 import { HandsScriptRunner, formatScriptResultCompact } from "../src/engine/script.js";
 import { SnapshotStore } from "../src/engine/snapshot.js";
 import { SafetyPolicyEngine } from "../src/safety/policy.js";
+import { TelemetryStore } from "../src/sidecar/telemetry.js";
 import { HandsError, type AxSnapshotResult, type IDriverClient } from "../src/types.js";
 
 class ScriptMockDriver implements IDriverClient {
@@ -468,5 +472,153 @@ describe("HandsScriptRunner (Codex-style persistent JS sandbox)", () => {
     });
     assert.equal(badScroll.ok, false);
     assert.equal(badScroll.error?.code, "internal_error");
+  });
+
+  it("supports ObserveItem.name, hands.click(item), hands.type(ref|item, text), and cross-observe refs in scripts", async () => {
+    const calls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const driver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        calls.push({ method, params });
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.8.1",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["ax_tree", "background_ax", "background_pid_input", "background_window_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "ax_snapshot") {
+          return {
+            app: "Google Chrome",
+            pid: 508,
+            window_id: 352,
+            window_title: "Publish",
+            window_bounds: { x: 0, y: 40, width: 1400, height: 860 },
+            nodes: [
+              {
+                ref: "@e62",
+                role: "AXButton",
+                label: "上传封面",
+                value: null,
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                bounds: { x: 100, y: 200, width: 120, height: 32 },
+                actions: ["AXPress"],
+                path: [0, 1],
+              },
+              {
+                ref: "@e88",
+                role: "AXTextField",
+                label: "填写标题",
+                value: "",
+                enabled: true,
+                focused: false,
+                is_secure: false,
+                bounds: { x: 100, y: 300, width: 300, height: 34 },
+                actions: ["AXSetValue"],
+                path: [0, 2],
+              },
+            ],
+            truncated: false,
+          } as T;
+        }
+        if (method === "ocr") {
+          return {
+            app: "Google Chrome",
+            window_id: 352,
+            lines: [
+              {
+                text: "填写标题",
+                confidence: 0.99,
+                bounds: { x: 100, y: 300, width: 80, height: 24 },
+                center: { x: 140, y: 312 },
+              },
+            ],
+          } as T;
+        }
+        return { ok: true, delivery: "background_window_pid" } as T;
+      },
+      async close() {},
+    };
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hands-script-"));
+    try {
+      const telemetry = new TelemetryStore({
+        dir: tmpDir,
+        auditDir: path.join(tmpDir, "logs"),
+        enabled: true,
+      });
+      const safety = new SafetyPolicyEngine();
+      const engine = new HandsEngine(driver, new SnapshotStore(), safety, telemetry);
+      const runner = new HandsScriptRunner(driver, engine, safety, telemetry);
+
+      const res = await runner.run({
+        show_hud: false,
+        code: `
+          const ax = await hands.observe({ app: "Google Chrome", window_id: 352, mode: "ax" });
+          const ocr = await hands.observe({ app: "Google Chrome", window_id: 352, mode: "ocr" });
+          const coverBtn = ax.findItem("上传封面");
+          const titleItem = ax.findItem("填写标题");
+          const nameMatchesLabel = titleItem.name === titleItem.label;
+          const jsonHasNoDupName = !JSON.stringify(titleItem).includes('"name"');
+
+          // 1. Click @e62 without snapshot_id even though OCR observe ran last
+          await hands.click("@e62");
+          // 2. Click ObserveItem directly (auto-carries ref + snapshot_id)
+          await hands.click(coverBtn);
+          // 3. Reversed hands.type(ref, text)
+          await hands.type(titleItem.ref, "经开区不一YOUNG-V13");
+          // 4. Reversed hands.type(item, text, opts)
+          await hands.type(titleItem, "新标题", { clear_first: true });
+          // 5. Canonical hands.type(text, item, opts)
+          await hands.type("最终标题", titleItem, { clear_first: true });
+          // 6. Both args look like refs -> keep canonical (text="@e62", ref="@e88") without swapping
+          await hands.type("@e62", "@e88");
+
+          return {
+            nameMatchesLabel,
+            jsonHasNoDupName,
+            ocrCount: ocr.ocr_count,
+            itemSnap: titleItem.snapshot_id === ax.snapshot_id,
+          };
+        `,
+      });
+
+      assert.equal(res.ok, true, res.error?.message);
+      assert.deepEqual({ ...(res.value as Record<string, unknown>) }, {
+        nameMatchesLabel: true,
+        jsonHasNoDupName: true,
+        ocrCount: 1,
+        itemSnap: true,
+      });
+
+      const typeCalls = calls.filter((c) => c.method === "type_text");
+      assert.equal(typeCalls.length, 4);
+      assert.equal(typeCalls[0]?.params?.text, "经开区不一YOUNG-V13");
+      assert.equal(typeCalls[1]?.params?.text, "新标题");
+      assert.equal(typeCalls[1]?.params?.clear_first, true);
+      assert.equal(typeCalls[2]?.params?.text, "最终标题");
+      assert.equal(typeCalls[2]?.params?.clear_first, true);
+      assert.equal(typeCalls[3]?.params?.text, "@e62");
+
+      // Two direct clicks on @e62 + four clicks before background typing on @e88
+      const clickCalls = calls.filter((c) => c.method === "click");
+      assert.equal(clickCalls.length, 6);
+      assert.equal(clickCalls[0]?.params?.x, 160);
+      assert.equal(clickCalls[0]?.params?.y, 216);
+      assert.equal(clickCalls[1]?.params?.x, 160);
+      assert.equal(clickCalls[1]?.params?.y, 216);
+
+      // Reversed calls should surface script_arg_coerced audit warnings
+      const auditSummary = telemetry.audit.summarize({ hours: 1 });
+      assert.equal(auditSummary.anomaly_counts.script_arg_coerced, 2);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

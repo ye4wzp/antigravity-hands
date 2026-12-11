@@ -52,6 +52,29 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
 }
 
 const MODIFIER_CHORD_PREFIX_RE = /^(cmd|command|meta|super|ctrl|control|alt|option|shift)\+/i;
+const REF_TOKEN_RE = /^@[em]\d+$/i;
+
+function isObserveItemLike(val: unknown): val is ObserveItem {
+  if (!isPlainObject(val)) return false;
+  if (typeof val.ref !== "string" || !REF_TOKEN_RE.test(val.ref.trim())) return false;
+  const hasCenter =
+    isPlainObject(val.center) &&
+    typeof val.center.x === "number" &&
+    typeof val.center.y === "number";
+  const hasBounds =
+    isPlainObject(val.bounds) &&
+    typeof val.bounds.x === "number" &&
+    typeof val.bounds.y === "number";
+  return hasCenter || hasBounds;
+}
+
+function extractObserveItemTarget(item: ObserveItem): Record<string, unknown> {
+  const out: Record<string, unknown> = { ref: item.ref.trim() };
+  if (typeof item.snapshot_id === "string" && item.snapshot_id.length > 0) {
+    out.snapshot_id = item.snapshot_id;
+  }
+  return out;
+}
 
 function parseChordString(raw: string): string[] | null {
   const trimmed = raw.trim();
@@ -233,9 +256,16 @@ export class HandsScriptRunner {
         throw new HandsError({
           code: "element_not_found",
           message:
-            'hands.click requires a @ref, OCR text, (x, y), or options object: hands.click("@e1", opts?) or hands.click({ x, y, ... }).',
+            'hands.click requires a @ref, ObserveItem, OCR text, (x, y), or options object: hands.click("@e1", opts?) or hands.click({ x, y, ... }).',
           retryable: false,
         });
+      }
+      if (isObserveItemLike(target)) {
+        return {
+          ...extractObserveItemTarget(target),
+          ...(isPlainObject(yOrOpts) ? yOrOpts : {}),
+          ...overrides,
+        };
       }
       const mapped = {
         ...target,
@@ -353,7 +383,7 @@ export class HandsScriptRunner {
           const y = Math.round(n.bounds.y);
           const width = Math.round(n.bounds.width);
           const height = Math.round(n.bounds.height);
-          return {
+          const item: ObserveItem = {
             ref: n.ref,
             role: n.role,
             label: n.label,
@@ -361,6 +391,14 @@ export class HandsScriptRunner {
             bounds: { x, y, width, height },
             center: { x: Math.round(x + width / 2), y: Math.round(y + height / 2) },
           };
+          // Expose `name` (alias of `label`) and `snapshot_id` non-enumerably so scripts
+          // can read `it.name` or pass `it` straight into `hands.click(it)` / `hands.type(it, ...)`
+          // without duplicating fields in compact JSON output.
+          Object.defineProperties(item, {
+            name: { value: n.label, enumerable: false, configurable: true },
+            snapshot_id: { value: res.snapshot_id, enumerable: false, configurable: true },
+          });
+          return item;
         });
         const winBounds = res.window_bounds ?? this.activeHudBounds;
         return {
@@ -486,34 +524,53 @@ export class HandsScriptRunner {
 
       type: async (
         textOrOpts: string | Record<string, unknown>,
-        target?: string | Record<string, unknown>
+        target?: string | Record<string, unknown>,
+        extraOpts?: Record<string, unknown>
       ) => {
         let text: unknown;
         let extra: Record<string, unknown>;
-        if (isPlainObject(textOrOpts)) {
+        const tailOpts = isPlainObject(extraOpts) ? extraOpts : {};
+        if (isObserveItemLike(textOrOpts) && typeof target === "string") {
+          recordArgCoercion("type", "reversed (item, text)");
+          text = target;
+          extra = { ...tailOpts, ...extractObserveItemTarget(textOrOpts) };
+        } else if (isPlainObject(textOrOpts)) {
           recordArgCoercion("type", "object-form { text, ... }");
           const targetObj =
             typeof target === "string"
               ? { ref: target }
-              : isPlainObject(target)
-                ? target
-                : {};
-          extra = { ...textOrOpts, ...targetObj };
+              : isObserveItemLike(target)
+                ? extractObserveItemTarget(target)
+                : isPlainObject(target)
+                  ? target
+                  : {};
+          extra = { ...textOrOpts, ...targetObj, ...tailOpts };
           text = extra.text;
+        } else if (
+          typeof textOrOpts === "string" &&
+          REF_TOKEN_RE.test(textOrOpts.trim()) &&
+          typeof target === "string" &&
+          !REF_TOKEN_RE.test(target.trim())
+        ) {
+          recordArgCoercion("type", "reversed (ref, text)");
+          text = target;
+          extra = { ...tailOpts, ref: textOrOpts.trim() };
         } else {
           text = textOrOpts;
           extra =
             typeof target === "string"
-              ? { ref: target }
-              : isPlainObject(target)
-                ? { ...target }
-                : {};
+              ? { ...tailOpts, ref: target }
+              : isObserveItemLike(target)
+                ? { ...tailOpts, ...extractObserveItemTarget(target) }
+                : isPlainObject(target)
+                  ? { ...target, ...tailOpts }
+                  : { ...tailOpts };
         }
         if (typeof text !== "string") {
           throw new HandsError({
             code: "internal_error",
             message:
-              'hands.type requires a string text: hands.type("text", opts?) or hands.type({ text: "...", ... }).',
+              'hands.type requires a string text: hands.type("text", refOrItemOrOpts?) or hands.type({ text: "...", ... }).',
             retryable: false,
           });
         }

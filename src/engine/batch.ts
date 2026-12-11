@@ -667,6 +667,9 @@ export class HandsEngine {
           retryable: true,
         });
       }
+      this.safety.assertTextTargetAllowed(params.ocr_text, {
+        allowDestructive: params.allow_destructive,
+      });
       this.safety.assertTextTargetAllowed(hit.text, {
         allowDestructive: params.allow_destructive,
       });

@@ -7,12 +7,13 @@ import { StdioDriverClient } from "../driver/client.js";
 import type { AuditSummary } from "../diagnostics/audit.js";
 import { getPackageVersion } from "../driver/locator.js";
 import { signalLiveDrivers } from "../hooks/runner.js";
-import type {
-  DriverHealth,
-  FocusAppResult,
-  IDriverClient,
-  ListWindowsResult,
-  ScreenshotResult,
+import {
+  HandsError,
+  type DriverHealth,
+  type FocusAppResult,
+  type IDriverClient,
+  type ListWindowsResult,
+  type ScreenshotResult,
 } from "../types.js";
 import { TelemetryStore, type TelemetryState } from "./telemetry.js";
 
@@ -523,16 +524,35 @@ export class HandsSidecarServer {
           max_width: this.liveMaxWidth,
         });
 
+      const isStaleWindowErr = (err: unknown): boolean => {
+        if (
+          err instanceof HandsError &&
+          (err.code === "window_not_found" || err.code === "window_not_visible")
+        ) {
+          return true;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        return /window_not_found|window_not_visible|no window found|not found|blank\/black|not visible|no matching/i.test(
+          msg
+        );
+      };
+
       let shot: ScreenshotResult;
       try {
         shot = await grab(targetApp, targetWindowId);
       } catch (firstErr) {
-        const msg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-        const isStaleWin =
-          /window_not_found|not found|blank\/black|not visible|no matching/i.test(msg);
+        const isStaleWin = isStaleWindowErr(firstErr);
         if (targetWindowId !== undefined && isStaleWin) {
           if (pinned) this.livePinnedWindowId = null;
-          shot = await grab(targetApp, undefined);
+          try {
+            shot = await grab(targetApp, undefined);
+          } catch (secondErr) {
+            if (targetApp && !pinned && isStaleWindowErr(secondErr)) {
+              shot = await grab(undefined, undefined);
+            } else {
+              throw secondErr;
+            }
+          }
         } else if (targetApp && !pinned && isStaleWin) {
           shot = await grab(undefined, undefined);
         } else {

@@ -792,4 +792,215 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
     assert.equal(res.method, "synthetic_click");
     assert.equal(calls.filter((c) => c.method === "click").length, 1);
   });
+
+  it("resolves cross-observe @eN/@mN refs across complementary same-window snapshots without resurrecting superseded or foreign-window refs", () => {
+    const store = new SnapshotStore();
+
+    // 1. Page 1 AX snapshot (@e1, @e2) on window 352
+    const ax1 = store.save({
+      app: "Google Chrome",
+      pid: 508,
+      window_id: 352,
+      window_title: "Page 1",
+      nodes: [
+        {
+          ref: "@e1",
+          role: "AXButton",
+          label: "Page 1 Button",
+          value: null,
+          enabled: true,
+          focused: false,
+          is_secure: false,
+          bounds: { x: 10, y: 20, width: 80, height: 24 },
+          actions: ["AXPress"],
+          path: [0],
+        },
+        {
+          ref: "@e2",
+          role: "AXTextField",
+          label: "Title",
+          value: "",
+          enabled: true,
+          focused: false,
+          is_secure: false,
+          bounds: { x: 10, y: 60, width: 200, height: 28 },
+          actions: ["AXSetValue"],
+          path: [1],
+        },
+      ],
+      truncated: false,
+    });
+
+    // 2. Follow-up OCR-only snapshot (@m1) on the SAME window 352
+    store.saveMarks({
+      app: "Google Chrome",
+      pid: 508,
+      window_id: 352,
+      window_title: "Page 1",
+      marks: [
+        {
+          index: 1,
+          ref: "@m1",
+          source: "ocr",
+          role: "OCRText",
+          label: "Save Draft",
+          bounds: { x: 300, y: 20, width: 90, height: 28 },
+          center: { x: 345, y: 34 },
+        },
+      ],
+    });
+
+    // Without snapshot_id, @e2 resolves via the complementary AX snapshot of window 352
+    const resolvedAx = store.resolveRef("@e2");
+    assert.equal(resolvedAx.snapshot.snapshot_id, ax1.snapshot_id);
+    assert.equal(resolvedAx.node.label, "Title");
+
+    // 3. Page 2 AX snapshot on the SAME window 352 (only @e1 exists now; @e2 is gone)
+    const ax2 = store.save({
+      app: "Google Chrome",
+      pid: 508,
+      window_id: 352,
+      window_title: "Page 2",
+      nodes: [
+        {
+          ref: "@e1",
+          role: "AXButton",
+          label: "Page 2 Button",
+          value: null,
+          enabled: true,
+          focused: false,
+          is_secure: false,
+          bounds: { x: 20, y: 20, width: 90, height: 24 },
+          actions: ["AXPress"],
+          path: [0],
+        },
+      ],
+      truncated: false,
+    });
+
+    // Complementary @m1 from same window still resolves even after ax2
+    const resolvedOcr = store.resolveRef("@m1");
+    assert.equal(resolvedOcr.node.label, "Save Draft");
+
+    // Superseded @e2 from ax1 MUST NOT be resurrected now that ax2 exists
+    assert.throws(
+      () => store.resolveRef("@e2"),
+      (err: unknown) => err instanceof HandsError && err.code === "element_not_found"
+    );
+
+    // Even after another OCR snapshot on window 352, @e1 resolves to ax2 (NOT ax1) and @e2 stays unresolvable
+    store.saveMarks({
+      app: "Google Chrome",
+      pid: 508,
+      window_id: 352,
+      window_title: "Page 2",
+      marks: [
+        {
+          index: 1,
+          ref: "@m1",
+          source: "ocr",
+          role: "OCRText",
+          label: "Publish",
+          bounds: { x: 400, y: 20, width: 80, height: 28 },
+          center: { x: 440, y: 34 },
+        },
+      ],
+    });
+    assert.equal(store.resolveRef("@e1").snapshot.snapshot_id, ax2.snapshot_id);
+    assert.throws(
+      () => store.resolveRef("@e2"),
+      (err: unknown) => err instanceof HandsError && err.code === "element_not_found"
+    );
+
+    // 4. Snapshot from a DIFFERENT window (999) MUST NOT borrow refs from window 352
+    store.saveMarks({
+      app: "Google Chrome",
+      pid: 508,
+      window_id: 999,
+      window_title: "Other Window",
+      marks: [
+        {
+          index: 1,
+          ref: "@m1",
+          source: "ocr",
+          role: "OCRText",
+          label: "Other",
+          bounds: { x: 10, y: 10, width: 40, height: 20 },
+          center: { x: 30, y: 20 },
+        },
+      ],
+    });
+    assert.throws(
+      () => store.resolveRef("@e1"),
+      (err: unknown) => err instanceof HandsError && err.code === "element_not_found"
+    );
+  });
+
+  it("recovers from single-char Vision OCR typos via high-threshold fuzzy matching without false positives or safety bypass", async () => {
+    const mkLine = (text: string, y: number) => ({
+      text,
+      confidence: 0.95,
+      bounds: { x: 100, y, width: 160, height: 28 },
+      center: { x: 180, y: y + 14 },
+    });
+
+    // Real Spirula Studio OCR typo: "据" -> "掘"
+    const typoLines = [
+      mkLine("取消并返回首页", 100),
+      mkLine("创建数掘集后开始训练", 200),
+      mkLine("Exp0rt Video", 300),
+    ];
+    assert.equal(
+      pickBestOcrLine(typoLines, "创建数据集后开始训练")?.text,
+      "创建数掘集后开始训练"
+    );
+    assert.equal(pickBestOcrLine(typoLines, "Export Video")?.text, "Exp0rt Video");
+
+    // Exact/substring match ALWAYS outranks fuzzy match
+    const mixedLines = [
+      mkLine("创建数掘集后开始训练", 100),
+      mkLine("点击 创建数据集后开始训练 按钮", 200),
+    ];
+    assert.equal(
+      pickBestOcrLine(mixedLines, "创建数据集后开始训练")?.text,
+      "点击 创建数据集后开始训练 按钮"
+    );
+
+    // Guardrails: short buttons (< 5 chars), distinct digits, and trailing option letters MUST NOT fuzzy-match
+    assert.equal(pickBestOcrLine([mkLine("导入视频", 100)], "导出视频"), null);
+    assert.equal(pickBestOcrLine([mkLine("取消", 100)], "确认"), null);
+    assert.equal(pickBestOcrLine([mkLine("Step 1", 100)], "Step 2"), null);
+    assert.equal(pickBestOcrLine([mkLine("第 10 页", 100)], "第 11 页"), null);
+    assert.equal(pickBestOcrLine([mkLine("Option A", 100)], "Option B"), null);
+    assert.equal(
+      pickBestOcrLine([mkLine("创建数掘集后开始训练", 100)], "创建数据集后开始训练", {
+        exclude: "训练",
+      }),
+      null
+    );
+
+    // Safety policy must still block destructive intent even if OCR garbled a character in the matched text
+    const destructiveTypoDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "ocr") {
+          return {
+            app: "Spirula Studio",
+            window_id: 700,
+            lines: [mkLine("永久珊除当前数据集", 260)],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const engine = new HandsEngine(
+      destructiveTypoDriver,
+      new SnapshotStore(),
+      new SafetyPolicyEngine()
+    );
+    await assert.rejects(
+      () => engine.clickTarget({ app: "Spirula Studio", ocr_text: "永久删除当前数据集" }),
+      (err: unknown) => err instanceof HandsError && err.code === "policy_blocked"
+    );
+  });
 });

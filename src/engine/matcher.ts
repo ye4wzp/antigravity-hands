@@ -5,15 +5,18 @@ export interface MatchOptions {
   exclude?: string | RegExp;
   role?: string;
   maxLength?: number;
+  fuzzy?: boolean;
 }
 
 export interface ObserveItem {
   ref: string;
   role: string;
   label: string;
+  name?: string;
   value: string | null;
   bounds: Rect;
   center: Point;
+  snapshot_id?: string;
 }
 
 const LEADING_OCR_ICON_NOISE = /^[\s/\\•·○◎口夕✎✏️+*\-—|[\]()「」【】.…]+/u;
@@ -52,6 +55,115 @@ function matchesExclude(text: string, exclude?: string | RegExp): boolean {
     return toSafeRegex(exclude).test(text);
   }
   return false;
+}
+
+const MIN_FUZZY_NEEDLE_LEN = 5;
+const MAX_FUZZY_HAYSTACK_LEN = 240;
+const TRAILING_SINGLE_ASCII_TOKEN_RE = /(?:^|\s)([a-z])$/i;
+
+/**
+ * Finds the minimum edit-distance substring match of `needle` inside `haystack`
+ * (Sellers' semi-global DP) within `maxDist`. Returns null if no substring matches.
+ */
+function bestFuzzySubstring(
+  needle: string,
+  haystack: string,
+  maxDist: number
+): { dist: number; matched: string } | null {
+  const n = needle.length;
+  const m = haystack.length;
+  if (n === 0 || m === 0 || m > MAX_FUZZY_HAYSTACK_LEN || maxDist <= 0) return null;
+
+  let prevDist = new Int32Array(m + 1);
+  let prevStart = new Int32Array(m + 1);
+  for (let j = 0; j <= m; j += 1) {
+    prevDist[j] = 0;
+    prevStart[j] = j;
+  }
+
+  let currDist = new Int32Array(m + 1);
+  let currStart = new Int32Array(m + 1);
+
+  for (let i = 1; i <= n; i += 1) {
+    currDist[0] = i;
+    currStart[0] = 0;
+    const nc = needle.charCodeAt(i - 1);
+    for (let j = 1; j <= m; j += 1) {
+      const subCost = prevDist[j - 1]! + (nc === haystack.charCodeAt(j - 1) ? 0 : 1);
+      const delCost = prevDist[j]! + 1;
+      const insCost = currDist[j - 1]! + 1;
+
+      if (subCost <= delCost && subCost <= insCost) {
+        currDist[j] = subCost;
+        currStart[j] = prevStart[j - 1]!;
+      } else if (delCost <= insCost) {
+        currDist[j] = delCost;
+        currStart[j] = prevStart[j]!;
+      } else {
+        currDist[j] = insCost;
+        currStart[j] = currStart[j - 1]!;
+      }
+    }
+    const tmpD = prevDist;
+    prevDist = currDist;
+    currDist = tmpD;
+    const tmpS = prevStart;
+    prevStart = currStart;
+    currStart = tmpS;
+  }
+
+  let bestDist = maxDist + 1;
+  let bestStart = 0;
+  let bestEnd = 0;
+  for (let j = 1; j <= m; j += 1) {
+    const d = prevDist[j]!;
+    if (d < bestDist) {
+      bestDist = d;
+      bestStart = prevStart[j]!;
+      bestEnd = j;
+    }
+  }
+  if (bestDist > maxDist) return null;
+  return { dist: bestDist, matched: haystack.slice(bestStart, bestEnd) };
+}
+
+/**
+ * High-threshold fuzzy fallback for single-character Vision/OCR typos on phrases length >= 5
+ * (e.g. `"创建数掘集后开始训练"` matching `"创建数据集后开始训练"`).
+ * Guards against false matches on numbered labels (`"Step 1"` vs `"Step 2"`), option letters
+ * (`"Option A"` vs `"Option B"`), and short buttons (`"导入视频"` vs `"导出视频"`).
+ * Always scores strictly below exact/substring matches (`1000..1500` vs `>= 1550`).
+ */
+function scoreFuzzyFallback(needle: string, cleanLow: string, rawLow: string): number {
+  if (needle.length < MIN_FUZZY_NEEDLE_LEN) return -1;
+  const maxDist = Math.min(3, Math.floor(needle.length * 0.2));
+  if (maxDist <= 0) return -1;
+
+  const hit = bestFuzzySubstring(needle, cleanLow, maxDist);
+  if (!hit || !hit.matched) return -1;
+
+  const sim = 1 - hit.dist / needle.length;
+  if (sim < 0.8) return -1;
+
+  // Never conflate distinct numbers (e.g., "Page 1" vs "Page 2", "第 10 页" vs "第 11 页").
+  const needleDigits = needle.replace(/\D+/g, "");
+  if (needleDigits.length > 0) {
+    const matchedDigits = hit.matched.replace(/\D+/g, "");
+    if (needleDigits !== matchedDigits) return -1;
+  }
+
+  // Never conflate trailing single-letter discriminators (e.g., "Option A" vs "Option B").
+  const needleTail = TRAILING_SINGLE_ASCII_TOKEN_RE.exec(needle);
+  if (needleTail) {
+    const matchedTail = TRAILING_SINGLE_ASCII_TOKEN_RE.exec(hit.matched.trim());
+    if (!matchedTail || matchedTail[1]!.toLowerCase() !== needleTail[1]!.toLowerCase()) {
+      return -1;
+    }
+  }
+
+  const ratio = Math.min(1, hit.matched.length / Math.max(1, rawLow.length));
+  const extraPenalty = Math.min(250, Math.max(0, rawLow.length - hit.matched.length) * 5);
+  return 1000 + Math.round(sim * 300) + Math.round(ratio * 200) - extraPenalty;
 }
 
 /**
@@ -102,7 +214,10 @@ export function scoreTextMatch(
 
   const idx = rawLow.indexOf(needle);
   const cleanIdx = cleanLow.indexOf(needle);
-  if (idx < 0 && cleanIdx < 0) return -1;
+  if (idx < 0 && cleanIdx < 0) {
+    if (opts?.fuzzy === false) return -1;
+    return scoreFuzzyFallback(needle, cleanLow, rawLow);
+  }
 
   const ratio = needle.length / Math.max(1, rawLow.length);
   const extraPenalty = Math.min(450, Math.max(0, rawLow.length - needle.length) * 5);
