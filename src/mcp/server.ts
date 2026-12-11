@@ -24,7 +24,7 @@ import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.8.1";
+export const SERVER_VERSION = "0.8.2";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {

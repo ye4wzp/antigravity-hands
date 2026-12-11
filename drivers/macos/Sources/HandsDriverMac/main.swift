@@ -2,9 +2,22 @@ import AppKit
 import Darwin
 import Foundation
 
-let DRIVER_VERSION = "0.8.1"
+let DRIVER_VERSION = "0.8.2"
 
 func currentProcessRssMb() -> Double? {
+    // Prefer task_vm_info.phys_footprint (matches macOS Activity Monitor "Memory" and
+    // excludes ~300 MB of read-only shared dyld cache pages counted by resident_size).
+    var vmInfo = task_vm_info_data_t()
+    var vmCount = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size) / 4
+    let vmKerr: kern_return_t = withUnsafeMutablePointer(to: &vmInfo) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(vmCount)) {
+            task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &vmCount)
+        }
+    }
+    if vmKerr == KERN_SUCCESS && vmInfo.phys_footprint > 0 {
+        return (Double(vmInfo.phys_footprint) / (1024.0 * 1024.0) * 10.0).rounded() / 10.0
+    }
+
     var info = mach_task_basic_info()
     var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
     let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) {

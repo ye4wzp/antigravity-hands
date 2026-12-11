@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DRIVER_VERSION: &str = "0.8.1";
+const DRIVER_VERSION: &str = "0.8.2";
 
 #[derive(Deserialize)]
 struct DriverRequest {
