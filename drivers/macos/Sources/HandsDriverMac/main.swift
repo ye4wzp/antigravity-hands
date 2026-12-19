@@ -3,7 +3,7 @@ import ApplicationServices
 import Darwin
 import Foundation
 
-let DRIVER_VERSION = "0.8.2"
+let DRIVER_VERSION = "0.9.0"
 
 func currentProcessRssMb() -> Double? {
     // Prefer task_vm_info.phys_footprint (matches macOS Activity Monitor "Memory" and

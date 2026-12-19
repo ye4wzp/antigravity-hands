@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const DRIVER_VERSION: &str = "0.8.2";
+const DRIVER_VERSION: &str = "0.9.0";
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);

@@ -72,7 +72,7 @@ Returns driver version, OS info, capabilities, permission status, and emergency-
   ```json
   {
     "driver": "macos-swift",
-    "version": "0.8.2",
+    "version": "0.9.0",
     "os": "darwin",
     "arch": "arm64",
     "os_version": "15.8.2",

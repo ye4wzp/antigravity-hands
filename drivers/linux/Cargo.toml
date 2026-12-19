@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-hands-driver-linux"
-version = "0.8.2"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 description = "Linux native Computer Use driver for Antigravity Hands (NDJSON stdio protocol v1.0)"

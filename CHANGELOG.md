@@ -2,7 +2,7 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
-## [Unreleased]
+## [0.9.0] - 2026-12-19
 - **Sidecar Security & Lifecycle Hardening (`src/sidecar/server.ts`, `src/sidecar/ui.html`)**:
   - Enforced fail-closed constant-time bearer token auth (`X-Sidecar-Token` or `?token=`) on **all** `/api/*` routes (both `GET` and `POST`), auto-generating a 24-byte `base64url` CSPRNG token when unset and only echoing the token into HTML after authentication.
   - Removed wildcard `Access-Control-Allow-Origin: *`; added strict loopback `Host`/`Origin` validation, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Type: application/json` enforcement on `POST`, hardened `FALLBACK_PRELOAD_JS`, and MIME allowlisting (`image/png` | `image/jpeg`).
