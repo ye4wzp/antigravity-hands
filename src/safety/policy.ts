@@ -68,30 +68,73 @@ const INTERACTIVE_ACTION_ROLES = new Set([
   "OCRText",
 ]);
 
+const BLOCKED_BUNDLE_ID_PREFIXES = [
+  "com.1password",
+  "com.agilebits.onepassword",
+  "com.bitwarden",
+  "com.apple.keychainaccess",
+  "com.apple.passwords",
+  "org.keepassxc",
+  "com.dashlane",
+  "com.lastpass",
+];
+
+function normalizeStringArray(val: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(val)) return [...fallback];
+  return val.filter((item): item is string => typeof item === "string");
+}
+
 export function loadSafetyConfig(configPath?: string): SafetyConfig {
   const targetPath =
     configPath ??
     path.join(os.homedir(), ".gemini", "config", "antigravity-hands.json");
 
   if (!fs.existsSync(targetPath)) {
-    return { ...DEFAULT_SAFETY_CONFIG };
+    return {
+      blockedApps: [...DEFAULT_SAFETY_CONFIG.blockedApps],
+      allowedApps: [...DEFAULT_SAFETY_CONFIG.allowedApps],
+      destructiveKeywords: [...DEFAULT_SAFETY_CONFIG.destructiveKeywords],
+      blockSecureFields: DEFAULT_SAFETY_CONFIG.blockSecureFields,
+      allowDestructiveByDefault: DEFAULT_SAFETY_CONFIG.allowDestructiveByDefault,
+    };
   }
 
   try {
-    const raw = JSON.parse(fs.readFileSync(targetPath, "utf8")) as Partial<SafetyConfig>;
+    const parsed = JSON.parse(fs.readFileSync(targetPath, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        blockedApps: [...DEFAULT_SAFETY_CONFIG.blockedApps],
+        allowedApps: [...DEFAULT_SAFETY_CONFIG.allowedApps],
+        destructiveKeywords: [...DEFAULT_SAFETY_CONFIG.destructiveKeywords],
+        blockSecureFields: DEFAULT_SAFETY_CONFIG.blockSecureFields,
+        allowDestructiveByDefault: DEFAULT_SAFETY_CONFIG.allowDestructiveByDefault,
+      };
+    }
+    const raw = parsed as Partial<SafetyConfig>;
     return {
-      blockedApps: raw.blockedApps ?? DEFAULT_SAFETY_CONFIG.blockedApps,
-      allowedApps: raw.allowedApps ?? DEFAULT_SAFETY_CONFIG.allowedApps,
-      destructiveKeywords:
-        raw.destructiveKeywords ?? DEFAULT_SAFETY_CONFIG.destructiveKeywords,
+      blockedApps: normalizeStringArray(raw.blockedApps, DEFAULT_SAFETY_CONFIG.blockedApps),
+      allowedApps: normalizeStringArray(raw.allowedApps, DEFAULT_SAFETY_CONFIG.allowedApps),
+      destructiveKeywords: normalizeStringArray(
+        raw.destructiveKeywords,
+        DEFAULT_SAFETY_CONFIG.destructiveKeywords
+      ),
       blockSecureFields:
-        raw.blockSecureFields ?? DEFAULT_SAFETY_CONFIG.blockSecureFields,
+        typeof raw.blockSecureFields === "boolean"
+          ? raw.blockSecureFields
+          : DEFAULT_SAFETY_CONFIG.blockSecureFields,
       allowDestructiveByDefault:
-        raw.allowDestructiveByDefault ??
-        DEFAULT_SAFETY_CONFIG.allowDestructiveByDefault,
+        typeof raw.allowDestructiveByDefault === "boolean"
+          ? raw.allowDestructiveByDefault
+          : DEFAULT_SAFETY_CONFIG.allowDestructiveByDefault,
     };
   } catch {
-    return { ...DEFAULT_SAFETY_CONFIG };
+    return {
+      blockedApps: [...DEFAULT_SAFETY_CONFIG.blockedApps],
+      allowedApps: [...DEFAULT_SAFETY_CONFIG.allowedApps],
+      destructiveKeywords: [...DEFAULT_SAFETY_CONFIG.destructiveKeywords],
+      blockSecureFields: DEFAULT_SAFETY_CONFIG.blockSecureFields,
+      allowDestructiveByDefault: DEFAULT_SAFETY_CONFIG.allowDestructiveByDefault,
+    };
   }
 }
 
@@ -106,12 +149,19 @@ export class SafetyPolicyEngine {
   }
 
   public getConfig(): SafetyConfig {
-    return { ...this.config };
+    return {
+      blockedApps: [...this.config.blockedApps],
+      allowedApps: [...this.config.allowedApps],
+      destructiveKeywords: [...this.config.destructiveKeywords],
+      blockSecureFields: this.config.blockSecureFields,
+      allowDestructiveByDefault: this.config.allowDestructiveByDefault,
+    };
   }
 
   public checkApp(appName?: string): SafetyVerdict {
     if (!appName) return { allowed: true };
     const normalized = appName.trim().toLowerCase();
+    if (!normalized) return { allowed: true };
 
     if (
       this.config.allowedApps.some(
@@ -121,9 +171,14 @@ export class SafetyPolicyEngine {
       return { allowed: true };
     }
 
-    const blockedMatch = this.config.blockedApps.find(
-      (b) => b.trim().toLowerCase() === normalized
-    );
+    const blockedMatch =
+      this.config.blockedApps.find((b) => {
+        const bl = b.trim().toLowerCase();
+        return bl.length > 0 && (normalized === bl || normalized.startsWith(`${bl} `) || normalized.startsWith(`${bl}-`));
+      }) ??
+      BLOCKED_BUNDLE_ID_PREFIXES.find(
+        (prefix) => normalized === prefix || normalized.startsWith(`${prefix}.`)
+      );
     if (blockedMatch) {
       return {
         allowed: false,
@@ -164,7 +219,12 @@ export class SafetyPolicyEngine {
     const allowDestructive =
       options?.allowDestructive ?? this.config.allowDestructiveByDefault;
 
-    if (!allowDestructive && !options?.isWrite && INTERACTIVE_ACTION_ROLES.has(node.role)) {
+    const isPressable =
+      INTERACTIVE_ACTION_ROLES.has(node.role) ||
+      (Array.isArray(node.actions) &&
+        node.actions.some((a) => a === "AXPress" || a === "invoke" || a === "press"));
+
+    if (!allowDestructive && !options?.isWrite && isPressable) {
       const labelNorm = node.label.trim().toLowerCase();
       if (labelNorm) {
         const matched = this.matchDestructiveKeyword(labelNorm);
@@ -252,7 +312,7 @@ export class SafetyPolicyEngine {
       const isAscii = /^[a-z0-9\s]+$/.test(kwLower);
       if (isAscii) {
         const escaped = kwLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const re = new RegExp(`(^|\\b)${escaped}(\\b|$)`, "i");
+        const re = new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, "i");
         if (re.test(labelLower)) return kw;
       } else if (labelLower.includes(kwLower)) {
         return kw;

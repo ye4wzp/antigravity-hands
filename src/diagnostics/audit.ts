@@ -164,13 +164,18 @@ export class AuditLogger {
   public readonly retentionDays: number;
   private lastPruneDay = "";
   private readonly throttleMap = new Map<string, number>();
+  private readonly summaryCache = new Map<string, { fingerprint: string; at: number; summary: AuditSummary }>();
 
   constructor(options?: { dir?: string; enabled?: boolean; retentionDays?: number }) {
     const runningUnderNodeTest = Boolean(process.env.NODE_TEST_CONTEXT);
     const hasExplicitDir = Boolean(options?.dir || process.env.ANTIGRAVITY_HANDS_AUDIT_DIR);
     this.enabled = options?.enabled ?? (!runningUnderNodeTest || hasExplicitDir);
     this.dir = options?.dir ?? getDefaultAuditDir();
-    this.retentionDays = Math.max(1, options?.retentionDays ?? DEFAULT_RETENTION_DAYS);
+    const rawRet = options?.retentionDays;
+    this.retentionDays =
+      typeof rawRet === "number" && Number.isFinite(rawRet)
+        ? Math.max(1, Math.floor(rawRet))
+        : DEFAULT_RETENTION_DAYS;
   }
 
   public filePathForDate(date = new Date()): string {
@@ -195,9 +200,10 @@ export class AuditLogger {
     }
 
     try {
-      fs.mkdirSync(this.dir, { recursive: true });
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       const nowDate = new Date(entry.ts);
-      const validDate = Number.isFinite(nowDate.getTime()) ? nowDate : new Date();
+      const wallNow = new Date();
+      const validDate = Number.isFinite(nowDate.getTime()) ? nowDate : wallNow;
       const dayKey = formatLocalDay(validDate);
       const filePath = path.join(this.dir, `audit-${dayKey}.jsonl`);
 
@@ -215,11 +221,20 @@ export class AuditLogger {
         return entry;
       }
 
-      fs.appendFileSync(filePath, JSON.stringify(entry) + "\n", "utf8");
+      fs.appendFileSync(filePath, JSON.stringify(entry) + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      this.summaryCache.clear();
 
-      if (this.lastPruneDay !== dayKey) {
-        this.lastPruneDay = dayKey;
-        this.pruneOldFiles(validDate);
+      // Always prune relative to real wall-clock time (never caller-supplied `input.ts`)
+      // so a future-dated record cannot wipe valid audit logs; only latch `lastPruneDay` on success.
+      const todayKey = formatLocalDay(wallNow);
+      if (this.lastPruneDay !== todayKey) {
+        const pruneRes = this.pruneOldFiles(wallNow);
+        if (!pruneRes.aborted) {
+          this.lastPruneDay = todayKey;
+        }
       }
     } catch {
       // Audit logging must never disrupt or crash desktop automation
@@ -253,8 +268,17 @@ export class AuditLogger {
       };
     }
 
-    const todayMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const cutoffMs = todayMidnight.getTime() - (this.retentionDays - 1) * 24 * 60 * 60 * 1000;
+    // Use calendar-day arithmetic so 23h/25h DST transitions never prune a day early.
+    const cutoffDate = new Date(
+      now.getFullYear(),
+      now.getMonth(),
+      now.getDate() - (this.retentionDays - 1),
+      0,
+      0,
+      0,
+      0
+    );
+    const cutoffMs = cutoffDate.getTime();
 
     let pruned = 0;
     let kept = 0;
@@ -265,8 +289,14 @@ export class AuditLogger {
         continue;
       }
       if (fileDate.getTime() < cutoffMs) {
+        const targetPath = path.join(this.dir, name);
         try {
-          fs.rmSync(path.join(this.dir, name), { force: true });
+          const st = fs.lstatSync(targetPath);
+          if (!st.isFile()) {
+            // Skip unexpected directories/symlinks instead of aborting mid-loop with EISDIR
+            continue;
+          }
+          fs.rmSync(targetPath, { force: true });
           pruned += 1;
         } catch (err) {
           return {
@@ -289,8 +319,16 @@ export class AuditLogger {
     maxRecentIssues?: number;
     now?: Date;
   }): AuditSummary {
-    const windowHours = Math.max(1, Math.min(24 * 30, options?.hours ?? 24));
-    const maxRecentIssues = Math.max(1, Math.min(100, options?.maxRecentIssues ?? 15));
+    const rawHours = options?.hours;
+    const windowHours =
+      typeof rawHours === "number" && Number.isFinite(rawHours)
+        ? Math.max(1, Math.min(24 * 30, rawHours))
+        : 24;
+    const rawMax = options?.maxRecentIssues;
+    const maxRecentIssues =
+      typeof rawMax === "number" && Number.isFinite(rawMax)
+        ? Math.max(1, Math.min(100, Math.floor(rawMax)))
+        : 15;
     const now = options?.now ?? new Date();
     const nowMs = now.getTime();
     const cutoffMs = nowMs - windowHours * 60 * 60 * 1000;
@@ -332,19 +370,39 @@ export class AuditLogger {
     // Include one extra day buffer for timezone edge cases
     const fileCutoffMs = cutoffDayStart.getTime() - 24 * 60 * 60 * 1000;
 
-    const durations: number[] = [];
-    const errorCounts: Record<string, number> = {};
-    const anomalyCounts: Record<string, number> = {};
-    const toolMap = new Map<string, { count: number; errors: number; warns: number; durSum: number; durN: number }>();
-    const appMap = new Map<string, { count: number; errors: number; warns: number }>();
-    const issues: AuditRecord[] = [];
-
+    const cacheKey = !options?.now ? `${windowHours}:${maxRecentIssues}` : null;
+    let fingerprint = "";
+    const candidateFiles: Array<{ name: string; fullPath: string }> = [];
     for (const name of names) {
       const fileDate = parseStrictAuditDay(name);
       if (!fileDate) continue;
       if (fileDate.getTime() < fileCutoffMs) continue;
-
       const fullPath = path.join(this.dir, name);
+      candidateFiles.push({ name, fullPath });
+      if (cacheKey) {
+        try {
+          const st = fs.statSync(fullPath);
+          fingerprint += `${name}:${st.size}:${Math.trunc(st.mtimeMs)};`;
+        } catch {
+          fingerprint += `${name}:err;`;
+        }
+      }
+    }
+    if (cacheKey) {
+      const cached = this.summaryCache.get(cacheKey);
+      if (cached && cached.fingerprint === fingerprint && nowMs - cached.at < 30_000) {
+        return cached.summary;
+      }
+    }
+
+    const durations: number[] = [];
+    const errorCountsMap = new Map<string, number>();
+    const anomalyCountsMap = new Map<string, number>();
+    const toolMap = new Map<string, { count: number; errors: number; warns: number; durSum: number; durN: number }>();
+    const appMap = new Map<string, { count: number; errors: number; warns: number }>();
+    const issues: AuditRecord[] = [];
+
+    for (const { name, fullPath } of candidateFiles) {
       let raw: string;
       try {
         raw = fs.readFileSync(fullPath, "utf8");
@@ -358,10 +416,19 @@ export class AuditLogger {
       for (const rawLine of raw.split(/\r?\n/)) {
         const line = rawLine.trim();
         if (!line) continue;
-        let rec: AuditRecord;
+        let parsed: unknown;
         try {
-          rec = JSON.parse(line) as AuditRecord;
+          parsed = JSON.parse(line);
         } catch {
+          empty.corrupt_lines += 1;
+          continue;
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          empty.corrupt_lines += 1;
+          continue;
+        }
+        const rec = parsed as AuditRecord;
+        if (typeof rec.ts !== "string") {
           empty.corrupt_lines += 1;
           continue;
         }
@@ -384,16 +451,18 @@ export class AuditLogger {
           durations.push(rec.duration_ms);
         }
 
-        if (rec.error_code) {
-          errorCounts[rec.error_code] = (errorCounts[rec.error_code] ?? 0) + 1;
+        if (typeof rec.error_code === "string" && rec.error_code) {
+          errorCountsMap.set(rec.error_code, (errorCountsMap.get(rec.error_code) ?? 0) + 1);
         }
         if (Array.isArray(rec.anomalies)) {
           for (const a of rec.anomalies) {
-            anomalyCounts[a] = (anomalyCounts[a] ?? 0) + 1;
+            if (typeof a === "string" && a) {
+              anomalyCountsMap.set(a, (anomalyCountsMap.get(a) ?? 0) + 1);
+            }
           }
         }
 
-        const tKey = rec.tool || "unknown";
+        const tKey = typeof rec.tool === "string" && rec.tool ? rec.tool : "unknown";
         const tStat = toolMap.get(tKey) ?? { count: 0, errors: 0, warns: 0, durSum: 0, durN: 0 };
         tStat.count += 1;
         if (!rec.ok) tStat.errors += 1;
@@ -404,7 +473,7 @@ export class AuditLogger {
         }
         toolMap.set(tKey, tStat);
 
-        if (rec.app) {
+        if (typeof rec.app === "string" && rec.app) {
           const aStat = appMap.get(rec.app) ?? { count: 0, errors: 0, warns: 0 };
           aStat.count += 1;
           if (!rec.ok) aStat.errors += 1;
@@ -414,6 +483,9 @@ export class AuditLogger {
 
         if (rec.severity !== "info") {
           issues.push(rec);
+          if (issues.length > maxRecentIssues * 4) {
+            issues.splice(0, issues.length - maxRecentIssues);
+          }
         }
       }
     }
@@ -429,6 +501,14 @@ export class AuditLogger {
       p95: percentile(durations, 95),
       max: durations.length > 0 ? Math.round(durations[durations.length - 1]!) : 0,
     };
+    const errorCounts: Record<string, number> = {};
+    for (const [k, v] of errorCountsMap) {
+      Object.defineProperty(errorCounts, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
+    const anomalyCounts: Record<string, number> = {};
+    for (const [k, v] of anomalyCountsMap) {
+      Object.defineProperty(anomalyCounts, k, { value: v, enumerable: true, writable: true, configurable: true });
+    }
     empty.error_counts = errorCounts;
     empty.anomaly_counts = anomalyCounts;
     empty.by_tool = [...toolMap.entries()]
@@ -451,6 +531,14 @@ export class AuditLogger {
       .sort((a, b) => b.count - a.count)
       .slice(0, 10);
     empty.recent_issues = issues.slice(-maxRecentIssues).reverse();
+
+    if (cacheKey) {
+      if (this.summaryCache.size > 8) {
+        const first = this.summaryCache.keys().next().value;
+        if (first) this.summaryCache.delete(first);
+      }
+      this.summaryCache.set(cacheKey, { fingerprint, at: nowMs, summary: empty });
+    }
 
     return empty;
   }

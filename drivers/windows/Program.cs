@@ -9,10 +9,8 @@ public static class Program
 
     public static async Task Main()
     {
-        Console.InputEncoding = System.Text.Encoding.UTF8;
-        Console.OutputEncoding = System.Text.Encoding.UTF8;
-
-        WinHudController.Shared.Start();
+        Console.InputEncoding = new System.Text.UTF8Encoding(false);
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
 
         string? line;
         while ((line = await Console.In.ReadLineAsync()) is not null)
@@ -58,28 +56,32 @@ public static class Program
     private static async Task<object> DispatchAsync(DriverRequest req)
     {
         var p = req.Params;
+        bool hasObj = p.HasValue && p.Value.ValueKind == JsonValueKind.Object;
 
         string? Str(string name) =>
-            p.HasValue && p.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+            hasObj && p!.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
                 ? v.GetString() : null;
 
         int? IntVal(string name) =>
-            p.HasValue && p.Value.TryGetProperty(name, out var v) && v.TryGetInt32(out var i) ? i : null;
+            hasObj && p!.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var i)
+                ? i : null;
 
         long? LongVal(string name) =>
-            p.HasValue && p.Value.TryGetProperty(name, out var v) && v.TryGetInt64(out var l) ? l : null;
+            hasObj && p!.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var l)
+                ? l : null;
 
         double? DblVal(string name) =>
-            p.HasValue && p.Value.TryGetProperty(name, out var v) && v.TryGetDouble(out var d) ? d : null;
+            hasObj && p!.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out var d) && double.IsFinite(d)
+                ? d : null;
 
         bool BoolVal(string name, bool def = false) =>
-            p.HasValue && p.Value.TryGetProperty(name, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)
+            hasObj && p!.Value.TryGetProperty(name, out var v) && (v.ValueKind == JsonValueKind.True || v.ValueKind == JsonValueKind.False)
                 ? v.GetBoolean() : def;
 
         List<string> StrList(string name)
         {
             var res = new List<string>();
-            if (p.HasValue && p.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
+            if (hasObj && p!.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in v.EnumerateArray())
                     if (item.ValueKind == JsonValueKind.String && item.GetString() is string s) res.Add(s);
@@ -90,32 +92,35 @@ public static class Program
         List<int> IntList(string name)
         {
             var res = new List<int>();
-            if (p.HasValue && p.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
+            if (hasObj && p!.Value.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in v.EnumerateArray())
-                    if (item.TryGetInt32(out var i)) res.Add(i);
+                    if (item.ValueKind == JsonValueKind.Number && item.TryGetInt32(out var i)) res.Add(i);
             }
             return res;
         }
 
         RectDto? ParseRect(string name)
         {
-            if (!p.HasValue || !p.Value.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Object)
+            if (!hasObj || !p!.Value.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Object)
                 return null;
-            if (v.TryGetProperty("x", out var x) && v.TryGetProperty("y", out var y) &&
-                v.TryGetProperty("width", out var w) && v.TryGetProperty("height", out var h))
+            if (v.TryGetProperty("x", out var x) && x.ValueKind == JsonValueKind.Number && x.TryGetDouble(out var xv) && double.IsFinite(xv) &&
+                v.TryGetProperty("y", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetDouble(out var yv) && double.IsFinite(yv) &&
+                v.TryGetProperty("width", out var w) && w.ValueKind == JsonValueKind.Number && w.TryGetDouble(out var wv) && double.IsFinite(wv) &&
+                v.TryGetProperty("height", out var h) && h.ValueKind == JsonValueKind.Number && h.TryGetDouble(out var hv) && double.IsFinite(hv))
             {
-                return new RectDto(x.GetDouble(), y.GetDouble(), w.GetDouble(), h.GetDouble());
+                return new RectDto(xv, yv, wv, hv);
             }
             return null;
         }
 
         PointDto? ParsePoint(string name)
         {
-            if (!p.HasValue || !p.Value.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Object)
+            if (!hasObj || !p!.Value.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Object)
                 return null;
-            if (v.TryGetProperty("x", out var x) && v.TryGetProperty("y", out var y))
-                return new PointDto(x.GetDouble(), y.GetDouble());
+            if (v.TryGetProperty("x", out var x) && x.ValueKind == JsonValueKind.Number && x.TryGetDouble(out var xv) && double.IsFinite(xv) &&
+                v.TryGetProperty("y", out var y) && y.ValueKind == JsonValueKind.Number && y.TryGetDouble(out var yv) && double.IsFinite(yv))
+                return new PointDto(xv, yv);
             return null;
         }
 
@@ -132,12 +137,17 @@ public static class Program
                 capabilities = new[]
                 {
                     "ax_tree", "background_ax", "window_screenshot", "som_annotate",
-                    "winrt_ocr", "lossless_clipboard", "hud_glow", "esc_abort"
+                    "winrt_ocr", "lossless_clipboard", "hud_glow", "esc_abort", "native_repeat"
                 },
-                emergency_stopped = WindowsBackend.IsEmergencyStopped
+                emergency_stopped = WindowsBackend.IsEmergencyStopped,
+                rss_mb = Math.Round(Environment.WorkingSet / 1_048_576.0, 1)
             },
             "reset_stop" => ResetAndReturn(),
-            "list_windows" => new { windows = WindowsBackend.ListWindows(Str("app"), BoolVal("include_minimized")) },
+            "list_windows" => new
+            {
+                windows = WindowsBackend.ListWindows(Str("app"), BoolVal("include_minimized")),
+                frontmost_app = WindowsBackend.GetForegroundAppName()
+            },
             "ax_snapshot" => UiaEngine.TakeSnapshot(Str("app"), LongVal("window_id"), IntVal("max_depth") ?? 20, IntVal("max_nodes") ?? 200),
             "ax_action" => UiaEngine.PerformAction(
                 IntVal("pid") ?? throw new DriverException("internal_error", "ax_action requires pid"),
@@ -148,9 +158,9 @@ public static class Program
             ),
             "focus_app" => WindowsBackend.FocusWindow(Str("app"), IntVal("pid"), LongVal("window_id")),
             "capture_focus_state" => WindowsBackend.CaptureFocusState(),
-            "restore_focus_state" => WindowsBackend.RestoreFocusState(IntVal("pid"), Str("app"), ParsePoint("cursor")),
+            "restore_focus_state" => WindowsBackend.RestoreFocusState(IntVal("pid"), Str("app"), LongVal("window_id"), ParsePoint("cursor")),
             "screenshot" => await WindowsBackend.CaptureAndOcrAsync(
-                Str("app"), LongVal("window_id"), false, IntVal("max_width") ?? 1280, BoolVal("annotate")
+                Str("app"), LongVal("window_id"), false, IntVal("max_width") ?? 1024, BoolVal("annotate")
             ),
             "ocr" => await WindowsBackend.CaptureAndOcrAsync(Str("app"), LongVal("window_id"), true, 0, false),
             "click" => WindowsBackend.Click(
@@ -160,9 +170,25 @@ public static class Program
                 IntVal("click_count") ?? 1,
                 BoolVal("restore_cursor")
             ),
-            "move_mouse" => WindowsBackend.MoveMouse(DblVal("x") ?? 0, DblVal("y") ?? 0),
-            "drag" => WindowsBackend.Drag(DblVal("x1") ?? 0, DblVal("y1") ?? 0, DblVal("x2") ?? 0, DblVal("y2") ?? 0, IntVal("duration_ms") ?? 250),
-            "scroll" => WindowsBackend.Scroll(DblVal("x") ?? 0, DblVal("y") ?? 0, IntVal("delta_x") ?? 0, IntVal("delta_y") ?? -120, IntVal("repeat") ?? 1, IntVal("delay_ms") ?? 35),
+            "move_mouse" => WindowsBackend.MoveMouse(
+                DblVal("x") ?? throw new DriverException("internal_error", "move_mouse requires x"),
+                DblVal("y") ?? throw new DriverException("internal_error", "move_mouse requires y")
+            ),
+            "drag" => WindowsBackend.Drag(
+                DblVal("x1") ?? throw new DriverException("internal_error", "drag requires x1"),
+                DblVal("y1") ?? throw new DriverException("internal_error", "drag requires y1"),
+                DblVal("x2") ?? throw new DriverException("internal_error", "drag requires x2"),
+                DblVal("y2") ?? throw new DriverException("internal_error", "drag requires y2"),
+                IntVal("duration_ms") ?? 250
+            ),
+            "scroll" => WindowsBackend.Scroll(
+                DblVal("x") ?? throw new DriverException("internal_error", "scroll requires x"),
+                DblVal("y") ?? throw new DriverException("internal_error", "scroll requires y"),
+                IntVal("delta_x") ?? 0,
+                IntVal("delta_y") ?? ((IntVal("delta_x") ?? 0) == 0 ? -120 : 0),
+                IntVal("repeat") ?? 1,
+                IntVal("delay_ms") ?? 35
+            ),
             "type_text" => WindowsBackend.TypeTextLossless(Str("text") ?? "", BoolVal("clear_first")),
             "press_key" => WindowsBackend.PressKey(Str("key") ?? throw new DriverException("internal_error", "press_key requires key"), StrList("modifiers"), IntVal("repeat") ?? 1, IntVal("delay_ms") ?? 35),
             "hotkey" => WindowsBackend.Hotkey(StrList("keys"), IntVal("repeat") ?? 1, IntVal("delay_ms") ?? 40),

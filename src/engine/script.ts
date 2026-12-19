@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import vm from "node:vm";
 import {
   HandsError,
@@ -48,11 +49,23 @@ function sleep(ms: number): Promise<void> {
 }
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
-  return typeof val === "object" && val !== null && !Array.isArray(val);
+  if (typeof val !== "object" || val === null || Array.isArray(val)) return false;
+  if (
+    types.isRegExp(val) ||
+    types.isDate(val) ||
+    types.isMap(val) ||
+    types.isSet(val) ||
+    types.isNativeError(val)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 const MODIFIER_CHORD_PREFIX_RE = /^(cmd|command|meta|super|ctrl|control|alt|option|shift)\+/i;
 const REF_TOKEN_RE = /^@[em]\d+$/i;
+
+const ITEM_METADATA_KEYS = new Set(["ref", "role", "label", "name", "value", "bounds", "center", "snapshot_id"]);
 
 function isObserveItemLike(val: unknown): val is ObserveItem {
   if (!isPlainObject(val)) return false;
@@ -60,16 +73,27 @@ function isObserveItemLike(val: unknown): val is ObserveItem {
   const hasCenter =
     isPlainObject(val.center) &&
     typeof val.center.x === "number" &&
-    typeof val.center.y === "number";
+    Number.isFinite(val.center.x) &&
+    typeof val.center.y === "number" &&
+    Number.isFinite(val.center.y);
   const hasBounds =
     isPlainObject(val.bounds) &&
     typeof val.bounds.x === "number" &&
-    typeof val.bounds.y === "number";
+    Number.isFinite(val.bounds.x) &&
+    typeof val.bounds.y === "number" &&
+    Number.isFinite(val.bounds.y);
   return hasCenter || hasBounds;
 }
 
 function extractObserveItemTarget(item: ObserveItem): Record<string, unknown> {
-  const out: Record<string, unknown> = { ref: item.ref.trim() };
+  const out: Record<string, unknown> = {};
+  // Preserve extra caller option overrides when spreading `{ ...item, allow_destructive: true }`
+  for (const [k, v] of Object.entries(item as unknown as Record<string, unknown>)) {
+    if (!ITEM_METADATA_KEYS.has(k)) {
+      out[k] = v;
+    }
+  }
+  out.ref = item.ref.trim().toLowerCase();
   if (typeof item.snapshot_id === "string" && item.snapshot_id.length > 0) {
     out.snapshot_id = item.snapshot_id;
   }
@@ -101,7 +125,7 @@ export class HandsScriptRunner {
   constructor(
     private readonly driver: IDriverClient,
     private readonly engine: HandsEngine,
-    private readonly safety: SafetyPolicyEngine,
+    _safety?: SafetyPolicyEngine,
     private readonly telemetry: TelemetryStore = new TelemetryStore()
   ) {}
 
@@ -143,10 +167,21 @@ export class HandsScriptRunner {
     const logs: string[] = [];
     let ops = 0;
     let timedOut = false;
+    const abortController = new AbortController();
     let lastScreenshot: ScreenshotResult | undefined;
     let activeApp: string | undefined;
     let activePid: number | undefined;
     let activeWindowId: number | undefined;
+
+    const assertNotTimedOut = () => {
+      if (timedOut || abortController.signal.aborted) {
+        throw new HandsError({
+          code: "timeout",
+          message: `hands_script exceeded timeout of ${timeoutMs}ms`,
+          retryable: true,
+        });
+      }
+    };
 
     this.telemetry.setActive(true, "hands_script starting");
 
@@ -158,13 +193,7 @@ export class HandsScriptRunner {
           retryable: false,
         });
       }
-      if (timedOut) {
-        throw new HandsError({
-          code: "timeout",
-          message: `hands_script exceeded timeout of ${timeoutMs}ms`,
-          retryable: true,
-        });
-      }
+      assertNotTimedOut();
       ops += 1;
       if (ops > maxOps) {
         throw new HandsError({
@@ -184,6 +213,7 @@ export class HandsScriptRunner {
           })
           .catch(() => undefined);
       }
+      assertNotTimedOut();
     };
 
     const allowMouseYieldFor = async (
@@ -221,11 +251,14 @@ export class HandsScriptRunner {
     const inheritTarget = (p: Record<string, unknown>): void => {
       if (p.ref) return;
       const appMatches = !p.app || (activeApp !== undefined && p.app === activeApp);
+      if (!p.app && activeApp) p.app = activeApp;
+      // Never leak previous app's window_id when the caller switched to a different app
+      if (p.window_id === undefined && activeWindowId !== undefined && appMatches) {
+        p.window_id = activeWindowId;
+      }
       const winMatches =
         p.window_id === undefined ||
         (activeWindowId !== undefined && p.window_id === activeWindowId);
-      if (!p.app && activeApp) p.app = activeApp;
-      if (p.window_id === undefined && activeWindowId !== undefined) p.window_id = activeWindowId;
       if (p.pid === undefined && activePid !== undefined && appMatches && winMatches) {
         p.pid = activePid;
       }
@@ -316,6 +349,10 @@ export class HandsScriptRunner {
           launch: params.launch ?? true,
         });
         if (res.bounds) this.activeHudBounds = res.bounds;
+        if (res.app && res.app !== activeApp) {
+          activePid = undefined;
+          activeWindowId = undefined;
+        }
         if (res.app) activeApp = res.app;
         if (typeof res.pid === "number" && res.pid > 0) activePid = res.pid;
         if (typeof res.window_id === "number" && res.window_id > 0) activeWindowId = res.window_id;
@@ -352,11 +389,16 @@ export class HandsScriptRunner {
                 ...(isPlainObject(target) ? target : {}),
                 ...(isPlainObject(extraOpts) ? extraOpts : {}),
               };
+        if (!params.app && activeApp) params.app = activeApp;
+        if (params.window_id === undefined && activeWindowId !== undefined && (!params.app || params.app === activeApp)) {
+          params.window_id = activeWindowId;
+        }
         await guardOp(`observe(${params.app ?? ""})`, false);
         const res = await this.engine.observe(params);
         if (res.window_bounds) this.activeHudBounds = res.window_bounds;
         if (res.app && res.app !== activeApp) {
           activePid = undefined;
+          activeWindowId = undefined;
         }
         if (
           typeof res.window_id === "number" &&
@@ -417,8 +459,11 @@ export class HandsScriptRunner {
           find: (needle: string | RegExp, opts?: MatchOptions): string | null => {
             const hit = findBestItem(items, needle, opts);
             if (hit) return hit.ref;
-            if (typeof needle === "string") {
-              const low = needle.toLowerCase();
+            const hasStrictOpts = Boolean(
+              opts?.role || opts?.exclude || opts?.maxLength !== undefined || opts?.fuzzy === false
+            );
+            if (typeof needle === "string" && needle.trim().length > 0 && !hasStrictOpts) {
+              const low = needle.trim().toLowerCase();
               const line = rawLines.find(
                 (l) => (l.startsWith("@e") || l.startsWith("@m")) && l.toLowerCase().includes(low)
               );
@@ -469,6 +514,10 @@ export class HandsScriptRunner {
                 ...(isPlainObject(target) ? target : {}),
                 ...(isPlainObject(extraOpts) ? extraOpts : {}),
               };
+        if (!params.app && activeApp) params.app = activeApp;
+        if (params.window_id === undefined && activeWindowId !== undefined && (!params.app || params.app === activeApp)) {
+          params.window_id = activeWindowId;
+        }
         await guardOp(`screenshot(${params.app ?? ""})`, false);
         const { shot, snapshot_id } = await this.engine.takeScreenshot(params);
         lastScreenshot = shot;
@@ -535,7 +584,7 @@ export class HandsScriptRunner {
           text = target;
           extra = { ...tailOpts, ...extractObserveItemTarget(textOrOpts) };
         } else if (isPlainObject(textOrOpts)) {
-          recordArgCoercion("type", "object-form { text, ... }");
+          // Documented official object-form overload — no script_arg_coerced warning noise
           const targetObj =
             typeof target === "string"
               ? { ref: target }
@@ -615,15 +664,17 @@ export class HandsScriptRunner {
         let mergedOpts: Record<string, unknown>;
 
         if (isPlainObject(keyOrChordOrOpts)) {
-          recordArgCoercion("key", "object-form { key|keys, ... }");
+          // Documented official object-form overload — no script_arg_coerced warning noise
           mergedOpts = { ...keyOrChordOrOpts, ...(isPlainObject(opts) ? opts : {}) };
           if (Array.isArray(mergedOpts.keys)) {
             keys = Array.from(mergedOpts.keys).filter(
               (k): k is string => typeof k === "string" && k.trim().length > 0
             );
           }
-          if (typeof mergedOpts.key === "string" && mergedOpts.key.trim().length > 0) {
-            const chord = !mergedOpts.modifiers ? parseChordString(mergedOpts.key) : null;
+          const hasExplicitModifiers =
+            Array.isArray(mergedOpts.modifiers) && mergedOpts.modifiers.length > 0;
+          if ((!keys || keys.length === 0) && typeof mergedOpts.key === "string" && mergedOpts.key.trim().length > 0) {
+            const chord = !hasExplicitModifiers ? parseChordString(mergedOpts.key) : null;
             if (chord) {
               keys = chord;
             } else {
@@ -637,7 +688,9 @@ export class HandsScriptRunner {
           );
         } else if (typeof keyOrChordOrOpts === "string" && keyOrChordOrOpts.trim().length > 0) {
           mergedOpts = isPlainObject(opts) ? { ...opts } : {};
-          const chord = !mergedOpts.modifiers ? parseChordString(keyOrChordOrOpts) : null;
+          const hasExplicitModifiers =
+            Array.isArray(mergedOpts.modifiers) && mergedOpts.modifiers.length > 0;
+          const chord = !hasExplicitModifiers ? parseChordString(keyOrChordOrOpts) : null;
           if (chord) {
             keys = chord;
           } else {
@@ -666,7 +719,11 @@ export class HandsScriptRunner {
         const resolvedApp =
           typeof mergedOpts.app === "string" ? mergedOpts.app : activeApp;
         const resolvedWin =
-          typeof mergedOpts.window_id === "number" ? mergedOpts.window_id : activeWindowId;
+          typeof mergedOpts.window_id === "number"
+            ? mergedOpts.window_id
+            : (!resolvedApp || resolvedApp === activeApp)
+              ? activeWindowId
+              : undefined;
         const resolvedPid =
           typeof mergedOpts.pid === "number"
             ? mergedOpts.pid
@@ -756,16 +813,13 @@ export class HandsScriptRunner {
         let explicitDeltaY: unknown;
 
         if (isPlainObject(xOrOpts)) {
-          recordArgCoercion(
-            "scroll",
-            typeof xOrOpts.direction === "string" ? "object-form direction/amount" : "object-form { x, y, ... }"
-          );
+          // Documented official object-form overload — no script_arg_coerced warning noise
           merged = { ...xOrOpts, ...(isPlainObject(yArg) ? yArg : {}) };
           x = merged.x;
           y = merged.y;
           explicitDeltaY = merged.delta_y;
         } else if (isPlainObject(deltaYOrOpts)) {
-          recordArgCoercion("scroll", "3-arg (x, y, opts)");
+          // Documented 3-arg (x, y, opts) overload
           merged = { ...deltaYOrOpts, ...(isPlainObject(opts) ? opts : {}) };
           x = xOrOpts;
           y = yArg;
@@ -825,7 +879,11 @@ export class HandsScriptRunner {
         const resolvedApp =
           typeof merged.app === "string" ? merged.app : activeApp;
         const resolvedWin =
-          typeof merged.window_id === "number" ? merged.window_id : activeWindowId;
+          typeof merged.window_id === "number"
+            ? merged.window_id
+            : (!resolvedApp || resolvedApp === activeApp)
+              ? activeWindowId
+              : undefined;
         const resolvedPid =
           typeof merged.pid === "number"
             ? merged.pid
@@ -935,7 +993,11 @@ export class HandsScriptRunner {
         const resolvedApp =
           typeof merged.app === "string" ? merged.app : activeApp;
         const resolvedWin =
-          typeof merged.window_id === "number" ? merged.window_id : activeWindowId;
+          typeof merged.window_id === "number"
+            ? merged.window_id
+            : (!resolvedApp || resolvedApp === activeApp)
+              ? activeWindowId
+              : undefined;
         const resolvedPid =
           typeof merged.pid === "number"
             ? merged.pid
@@ -970,22 +1032,64 @@ export class HandsScriptRunner {
       },
 
       wait: async (ms: number) => {
-        const clamped = Math.min(30_000, Math.max(0, ms));
+        const clamped = typeof ms === "number" && Number.isFinite(ms) ? Math.min(30_000, Math.max(0, ms)) : 0;
         await guardOp(`wait(${clamped}ms)`, false);
-        await sleep(clamped);
+        if (clamped <= 0) return;
+        await new Promise<void>((resolve) => {
+          if (abortController.signal.aborted) {
+            resolve();
+            return;
+          }
+          const onAbort = () => {
+            clearTimeout(t);
+            resolve();
+          };
+          const t = setTimeout(() => {
+            abortController.signal.removeEventListener("abort", onAbort);
+            resolve();
+          }, clamped);
+          abortController.signal.addEventListener("abort", onAbort, { once: true });
+        });
+        assertNotTimedOut();
       },
 
-      waitFor: async (opts: {
-        app?: string;
-        window_id?: number;
-        label?: string;
-        role?: string;
-        ocr_text?: string;
-        timeout_ms?: number;
-        poll_ms?: number;
-      }) => {
-        await guardOp(`waitFor(${opts.ocr_text ?? opts.label ?? opts.role ?? "UI"})`, false);
-        return this.engine.waitFor(opts);
+      waitFor: async (
+        optsOrText:
+          | string
+          | {
+              app?: string;
+              window_id?: number;
+              label?: string;
+              role?: string;
+              ocr_text?: string;
+              timeout_ms?: number;
+              poll_ms?: number;
+            }
+      ) => {
+        const opts =
+          typeof optsOrText === "string"
+            ? { ocr_text: optsOrText }
+            : isPlainObject(optsOrText)
+              ? { ...optsOrText }
+              : {};
+        const resolvedApp = typeof opts.app === "string" ? opts.app : activeApp;
+        const resolvedWin =
+          typeof opts.window_id === "number"
+            ? opts.window_id
+            : (!resolvedApp || resolvedApp === activeApp)
+              ? activeWindowId
+              : undefined;
+        await guardOp(`waitFor(${String(opts.ocr_text ?? opts.label ?? opts.role ?? "UI")})`, false);
+        return this.engine.waitFor({
+          app: resolvedApp,
+          window_id: resolvedWin,
+          label: typeof opts.label === "string" ? opts.label : undefined,
+          role: typeof opts.role === "string" ? opts.role : undefined,
+          ocr_text: typeof opts.ocr_text === "string" ? opts.ocr_text : undefined,
+          timeout_ms: typeof opts.timeout_ms === "number" ? opts.timeout_ms : undefined,
+          poll_ms: typeof opts.poll_ms === "number" ? opts.poll_ms : undefined,
+          signal: abortController.signal,
+        });
       },
     };
 
@@ -994,7 +1098,14 @@ export class HandsScriptRunner {
       state: this.persistentState,
       log: (...args: unknown[]) => {
         const line = args
-          .map((a) => (typeof a === "string" ? a : JSON.stringify(a)))
+          .map((a) => {
+            if (typeof a === "string") return a;
+            try {
+              return JSON.stringify(sanitizeScriptValueForOutput(a));
+            } catch {
+              return "[unserializable]";
+            }
+          })
           .join(" ");
         logs.push(line.slice(0, 400));
         if (logs.length > 40) logs.shift();
@@ -1011,13 +1122,18 @@ export class HandsScriptRunner {
     let timeoutHandle: NodeJS.Timeout | undefined;
     try {
       const script = new vm.Script(wrappedSource, { filename: "hands_script.js" });
-      const execPromise = script.runInContext(context, {
-        timeout: Math.min(timeoutMs, 10_000),
-      }) as Promise<unknown>;
+      const execPromise = Promise.resolve(
+        script.runInContext(context, {
+          timeout: Math.min(timeoutMs, 10_000),
+        })
+      );
+      // Prevent unhandledRejection crash if execPromise rejects after timeoutPromise wins Promise.race
+      execPromise.catch(() => undefined);
 
       const timeoutPromise = new Promise<never>((_, reject) => {
         timeoutHandle = setTimeout(() => {
           timedOut = true;
+          abortController.abort();
           reject(
             new HandsError({
               code: "timeout",
@@ -1047,12 +1163,22 @@ export class HandsScriptRunner {
         screenshot: lastScreenshot,
       };
     } catch (err) {
+      let errMsg: string;
+      if (err instanceof Error) {
+        errMsg = err.message;
+      } else {
+        try {
+          errMsg = String(err);
+        } catch {
+          errMsg = "[non-stringifiable error]";
+        }
+      }
       const payload =
         err instanceof HandsError
           ? { code: String(err.code), message: err.message }
           : {
               code: "script_error",
-              message: err instanceof Error ? err.message : String(err),
+              message: errMsg,
             };
       const durationMs = Date.now() - start;
       const isPolicy =
@@ -1093,9 +1219,15 @@ export class HandsScriptRunner {
   }
 }
 
-function sanitizeScriptValueForOutput(val: unknown): unknown {
-  if (val === null || val === undefined || typeof val !== "object") return val;
-  if (Array.isArray(val)) return val.map(sanitizeScriptValueForOutput);
+function sanitizeScriptValueForOutput(val: unknown, seen = new WeakSet<object>()): unknown {
+  if (val === null || val === undefined) return val;
+  if (typeof val === "bigint") return val.toString();
+  if (typeof val !== "object") return val;
+  if (types.isDate(val)) return val.toISOString();
+  if (types.isRegExp(val)) return val.toString();
+  if (seen.has(val)) return "[Circular]";
+  seen.add(val);
+  if (Array.isArray(val)) return val.map((item) => sanitizeScriptValueForOutput(item, seen));
 
   const obj = val as Record<string, unknown>;
   // Prevent nested observe objects (e.g. `{ p30: obs30, p31: obs31 }`) from dumping redundant
@@ -1113,7 +1245,12 @@ function sanitizeScriptValueForOutput(val: unknown): unknown {
 
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    out[k] = sanitizeScriptValueForOutput(v);
+    Object.defineProperty(out, k, {
+      value: sanitizeScriptValueForOutput(v, seen),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return out;
 }

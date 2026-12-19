@@ -7,6 +7,7 @@ import {
   type OcrLine,
   type Rect,
   type SemanticSelector,
+  type SnapshotModality,
   type StoredSnapshot,
 } from "../types.js";
 
@@ -18,13 +19,14 @@ export class SnapshotStore {
   private order: string[] = [];
   private counter = 0;
 
-  public save(raw: AxSnapshotResult): StoredSnapshot {
+  public save(raw: AxSnapshotResult, modality?: SnapshotModality): StoredSnapshot {
     const suffix = crypto.randomBytes(2).toString("hex");
     const snapshot_id = `s_${++this.counter}_${suffix}`;
     const stored: StoredSnapshot = {
       ...raw,
       snapshot_id,
       captured_at: Date.now(),
+      ...(modality ? { modality } : {}),
     };
 
     this.snapshots.set(snapshot_id, stored);
@@ -57,18 +59,25 @@ export class SnapshotStore {
       actions: [],
       path: [],
     }));
-    return this.save({
-      app: params.app,
-      pid: params.pid ?? 0,
-      window_id: params.window_id,
-      window_title: params.window_title ?? params.app,
-      window_bounds: params.window_bounds,
-      nodes,
-      truncated: false,
-    });
+    return this.save(
+      {
+        app: params.app,
+        pid: params.pid ?? 0,
+        window_id: params.window_id,
+        window_title: params.window_title ?? params.app,
+        window_bounds: params.window_bounds,
+        nodes,
+        truncated: false,
+      },
+      "marks"
+    );
   }
 
-  public mergeOcrLines(base: AxSnapshotResult, lines: OcrLine[]): StoredSnapshot {
+  public mergeOcrLines(
+    base: AxSnapshotResult,
+    lines: OcrLine[],
+    modality: SnapshotModality = base.nodes.length > 0 ? "both" : "ocr"
+  ): StoredSnapshot {
     const existingCenters = base.nodes.map((n) => ({
       x: n.bounds.x + n.bounds.width / 2,
       y: n.bounds.y + n.bounds.height / 2,
@@ -98,10 +107,13 @@ export class SnapshotStore {
       });
     }
 
-    return this.save({
-      ...base,
-      nodes: mergedNodes,
-    });
+    return this.save(
+      {
+        ...base,
+        nodes: mergedNodes,
+      },
+      modality
+    );
   }
 
   public get(snapshotId?: string): StoredSnapshot | null {
@@ -154,8 +166,24 @@ export class SnapshotStore {
         : normalizedRef.startsWith("@e")
           ? "@e"
           : null;
-      const latestHasSameNamespace =
-        refPrefix !== null && snapshot.nodes.some((n) => n.ref.startsWith(refPrefix));
+      const coversPrefix = (snap: StoredSnapshot, prefix: "@e" | "@m"): boolean => {
+        if (snap.modality) {
+          if (prefix === "@e") return snap.modality === "ax" || snap.modality === "both";
+          return snap.modality === "ocr" || snap.modality === "marks" || snap.modality === "both";
+        }
+        return snap.nodes.some((n) => n.ref.startsWith(prefix));
+      };
+      const isSameWindow = (a: StoredSnapshot, b: StoredSnapshot): boolean => {
+        if (a.window_id !== undefined || b.window_id !== undefined) {
+          return a.window_id !== undefined && b.window_id !== undefined && a.window_id === b.window_id;
+        }
+        const appA = a.app.trim().toLowerCase();
+        const appB = b.app.trim().toLowerCase();
+        if (!appA || appA === "desktop" || appA !== appB) return false;
+        if (a.pid > 0 && b.pid > 0 && a.pid !== b.pid) return false;
+        return true;
+      };
+      const latestHasSameNamespace = refPrefix !== null && coversPrefix(snapshot, refPrefix);
 
       if (refPrefix && !latestHasSameNamespace) {
         for (let i = this.order.length - 2; i >= 0; i -= 1) {
@@ -164,12 +192,8 @@ export class SnapshotStore {
           const cand = this.snapshots.get(candId);
           if (!cand) continue;
           if (now - cand.captured_at > maxAgeMs) continue;
-          const sameWindow =
-            snapshot.window_id !== undefined && cand.window_id !== undefined
-              ? snapshot.window_id === cand.window_id
-              : snapshot.app.toLowerCase() === cand.app.toLowerCase();
-          if (!sameWindow) continue;
-          if (!cand.nodes.some((n) => n.ref.startsWith(refPrefix))) continue;
+          if (!isSameWindow(snapshot, cand)) continue;
+          if (!coversPrefix(cand, refPrefix)) continue;
 
           const hit = cand.nodes.find((n) => n.ref === normalizedRef);
           if (hit) {
@@ -196,6 +220,9 @@ export class SnapshotStore {
     const wantLabel = selector.label?.trim().toLowerCase();
     const wantRole = selector.role?.trim().toLowerCase();
     const wantValue = selector.value?.trim().toLowerCase();
+    if (!wantLabel && !wantRole && !wantValue) {
+      return null;
+    }
 
     const matches = (node: AxNode, exactLabel: boolean): boolean => {
       if (wantRole && !node.role.toLowerCase().includes(wantRole)) return false;

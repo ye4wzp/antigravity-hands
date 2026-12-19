@@ -61,9 +61,12 @@ export interface AxSnapshotResult {
   truncated: boolean;
 }
 
+export type SnapshotModality = "ax" | "ocr" | "both" | "marks";
+
 export interface StoredSnapshot extends AxSnapshotResult {
   snapshot_id: string;
   captured_at: number;
+  modality?: SnapshotModality;
 }
 
 export interface AnnotatedMark {
@@ -89,6 +92,7 @@ export interface ScreenshotResult {
   marks?: AnnotatedMark[];
   capture_backend?: string;
   sck_timed_out?: boolean;
+  sck_circuit_open?: boolean;
 }
 
 export interface OcrLine {
@@ -104,6 +108,7 @@ export interface OcrResult {
   lines: OcrLine[];
   capture_backend?: string;
   sck_timed_out?: boolean;
+  sck_circuit_open?: boolean;
 }
 
 export type ObserveMode = "auto" | "ax" | "ocr" | "both";

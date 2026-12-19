@@ -54,17 +54,26 @@ enum AccessibilityEngine {
         includeMenubar: Bool
     ) throws -> AxSnapshotResultDTO {
         try Permissions.requireAccessibility()
+        let clampedDepth = max(1, min(64, maxDepth))
+        let clampedNodes = max(1, min(2000, maxNodes))
+        let maxVisited = 10_000
+        let deadline = ProcessInfo.processInfo.systemUptime + 4.0
+        var visitedCount = 0
         let winInfo = try WindowManager.resolveWindow(app: app, pid: nil, windowId: windowId)
-        let appEl = AXUIElementCreateApplication(pid_t(winInfo.pid))
-        // Prevent hung apps from stalling AX IPC for macOS's default 6s timeout
-        AXUIElementSetMessagingTimeout(appEl, 1.5)
+        guard let pid32 = Int32(exactly: winInfo.pid) else {
+            throw DriverError.windowNotFound("Invalid pid \(winInfo.pid)")
+        }
+        let appEl = AXUIElementCreateApplication(pid32)
         // Wake Chromium/Chrome/Electron lazy web-DOM accessibility trees reliably
         AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
 
-        let rootWindow = findMatchingAxWindow(appEl: appEl, winInfo: winInfo) ?? appEl
+        let rootWindow = findMatchingAxWindow(appEl: appEl, winInfo: winInfo, strictWindowId: false) ?? appEl
         let rootTitle = stringAttr(rootWindow, kAXTitleAttribute) ?? winInfo.title
-        let rootBounds = rectAttr(rootWindow) ?? winInfo.bounds
+        let rawRootBounds = rectAttr(rootWindow) ?? winInfo.bounds
+        let rootBounds = (rawRootBounds.x.isFinite && rawRootBounds.y.isFinite && rawRootBounds.width.isFinite && rawRootBounds.height.isFinite)
+            ? rawRootBounds
+            : winInfo.bounds
 
         var nodes: [AxNodeDTO] = []
         var truncated = false
@@ -73,13 +82,14 @@ enum AccessibilityEngine {
         var seenInteractiveSignatures: Set<String> = []
 
         func walk(_ el: AXUIElement, depth: Int, path: [Int]) {
-            if nodes.count >= maxNodes {
+            if nodes.count >= clampedNodes || visitedCount >= maxVisited || ProcessInfo.processInfo.systemUptime > deadline {
                 truncated = true
                 return
             }
-            if depth > maxDepth {
+            if depth > clampedDepth {
                 return
             }
+            visitedCount += 1
 
             // Single batched Mach IPC call for all 13 attributes (4-6x faster than individual calls)
             var valuesRef: CFArray?
@@ -145,8 +155,10 @@ enum AccessibilityEngine {
             if visibleInViewport && (isInteractive || isInformativeText) {
                 let finalLabel = !label.isEmpty ? label : (rawValue ?? "")
                 let trimmedLabel = finalLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                let cxBucket = Int((bounds.x + bounds.width / 2.0) / 16.0)
-                let cyBucket = Int((bounds.y + bounds.height / 2.0) / 16.0)
+                let cxRaw = (bounds.x + bounds.width / 2.0) / 16.0
+                let cyRaw = (bounds.y + bounds.height / 2.0) / 16.0
+                let cxBucket = cxRaw.isFinite ? Int(max(-1_000_000.0, min(1_000_000.0, cxRaw))) : 0
+                let cyBucket = cyRaw.isFinite ? Int(max(-1_000_000.0, min(1_000_000.0, cyRaw))) : 0
                 let sig = "\(trimmedLabel.lowercased())|\(cxBucket)|\(cyBucket)"
 
                 let skipRedundantStaticText = !isInteractive && !trimmedLabel.isEmpty && seenInteractiveSignatures.contains(sig)
@@ -174,7 +186,7 @@ enum AccessibilityEngine {
                 return
             }
             for (idx, child) in children.enumerated() {
-                if nodes.count >= maxNodes {
+                if nodes.count >= clampedNodes || visitedCount >= maxVisited || ProcessInfo.processInfo.systemUptime > deadline {
                     truncated = true
                     break
                 }
@@ -206,9 +218,18 @@ enum AccessibilityEngine {
         try SafetyGuard.shared.checkNotStopped()
 
         let winInfo = try WindowManager.resolveWindow(app: nil, pid: pid, windowId: windowId)
-        let appEl = AXUIElementCreateApplication(pid_t(pid))
-        guard let rootWindow = findMatchingAxWindow(appEl: appEl, winInfo: winInfo) ?? Optional(appEl) else {
-            throw DriverError.windowNotFound("Could not resolve AX root for pid \(pid)")
+        guard let pid32 = Int32(exactly: winInfo.pid) else {
+            throw DriverError.windowNotFound("Invalid pid \(winInfo.pid)")
+        }
+        let appEl = AXUIElementCreateApplication(pid32)
+        let rootWindow: AXUIElement
+        if let wid = windowId, wid > 0 {
+            guard let exact = findMatchingAxWindow(appEl: appEl, winInfo: winInfo, strictWindowId: true) else {
+                throw DriverError.windowNotFound("AX window #\(wid) is no longer available (closed, minimized, or in another Space).")
+            }
+            rootWindow = exact
+        } else {
+            rootWindow = findMatchingAxWindow(appEl: appEl, winInfo: winInfo, strictWindowId: false) ?? appEl
         }
 
         var current = rootWindow
@@ -290,7 +311,7 @@ enum AccessibilityEngine {
         return val as? [AXUIElement]
     }
 
-    private static func findMatchingAxWindow(appEl: AXUIElement, winInfo: WindowInfoDTO) -> AXUIElement? {
+    private static func findMatchingAxWindow(appEl: AXUIElement, winInfo: WindowInfoDTO, strictWindowId: Bool) -> AXUIElement? {
         var windowsRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &windowsRef) == .success,
            let axWindows = windowsRef as? [AXUIElement], !axWindows.isEmpty {
@@ -300,6 +321,9 @@ enum AccessibilityEngine {
                     if _AXUIElementGetWindow(w, &cgWid) == .success, Int(cgWid) == winInfo.window_id {
                         return w
                     }
+                }
+                if strictWindowId {
+                    return nil
                 }
             }
             if !winInfo.title.isEmpty {
@@ -319,10 +343,14 @@ enum AccessibilityEngine {
             }
             return axWindows.first
         }
+        if strictWindowId {
+            return nil
+        }
 
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let focused = focusedRef {
+           let focused = focusedRef,
+           CFGetTypeID(focused) == AXUIElementGetTypeID() {
             return (focused as! AXUIElement)
         }
         return nil

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,6 +24,13 @@ export function getPluginTargetDir(scope: InstallScope, cwd = process.cwd()): st
   return path.join(os.homedir(), ".gemini", "config", "plugins", "antigravity-hands");
 }
 
+function quoteShellArg(arg: string): string {
+  if (process.platform === "win32") {
+    return `"${arg.replace(/"/g, '\\"')}"`;
+  }
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 export async function installPlugin(options: {
   scope: InstallScope;
   cwd?: string;
@@ -35,111 +43,172 @@ export async function installPlugin(options: {
   downloadError?: string;
 }> {
   const sourcePluginDir = path.join(PACKAGE_ROOT, "plugin");
-  const targetDir = getPluginTargetDir(options.scope, options.cwd);
-  const runtimeDir = path.join(targetDir, "runtime");
-  const runtimeDistDir = path.join(runtimeDir, "dist");
-  const runtimeBinDir = path.join(runtimeDir, "bin");
-  const cliEntry = path.join(runtimeDistDir, "cli.js");
+  const targetDir = path.resolve(getPluginTargetDir(options.scope, options.cwd));
+  const resolvedPkgRoot = path.resolve(PACKAGE_ROOT);
+  if (
+    resolvedPkgRoot === targetDir ||
+    resolvedPkgRoot.startsWith(targetDir + path.sep)
+  ) {
+    throw new Error(
+      `Refusing to reinstall into "${targetDir}" from inside its own runtime (${resolvedPkgRoot}). Run from the source repo or \`npx -y antigravity-hands install\`.`
+    );
+  }
+  if (!fs.existsSync(sourcePluginDir)) {
+    throw new Error(`Plugin source directory missing: ${sourcePluginDir}`);
+  }
+
+  const finalCliEntry = path.join(targetDir, "runtime", "dist", "cli.js");
+  const finalBinDir = path.join(targetDir, "runtime", "bin");
   const nodeExec = process.execPath;
 
-  fs.mkdirSync(path.dirname(targetDir), { recursive: true });
-  fs.rmSync(targetDir, { recursive: true, force: true });
-  fs.cpSync(sourcePluginDir, targetDir, { recursive: true });
+  const parentDir = path.dirname(targetDir);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const suffix = `${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  const stagingDir = path.join(parentDir, `.antigravity-hands.staging-${suffix}`);
+  const backupDir = path.join(parentDir, `.antigravity-hands.backup-${suffix}`);
 
-  // Copy compiled JS runtime into plugin/runtime/ so `npx antigravity-hands install`
-  // remains 100% self-contained even after npm cleans ephemeral npx temp caches.
-  fs.mkdirSync(runtimeDir, { recursive: true });
-  fs.cpSync(path.join(PACKAGE_ROOT, "dist"), runtimeDistDir, { recursive: true });
-  fs.copyFileSync(
-    path.join(PACKAGE_ROOT, "package.json"),
-    path.join(runtimeDir, "package.json")
-  );
+  const stagingRuntimeDir = path.join(stagingDir, "runtime");
+  const stagingDistDir = path.join(stagingRuntimeDir, "dist");
+  const stagingBinDir = path.join(stagingRuntimeDir, "bin");
 
-  // Resolve local native driver or auto-download verified prebuilt binary from GitHub Release
-  const located = locateDriverBinary();
   let driverPath: string | null = null;
   let driverSource: "local" | "downloaded" | "missing" = "missing";
   let downloadError: string | undefined;
 
-  if (located.resolvedPath) {
-    const targetBin = path.join(runtimeBinDir, located.binaryName);
-    const buf = fs.readFileSync(located.resolvedPath);
-    installExecutableFile(buf, targetBin);
-    driverPath = targetBin;
-    driverSource = "local";
-  } else if (options.allowDownload !== false) {
+  try {
+    fs.cpSync(sourcePluginDir, stagingDir, { recursive: true });
+
+    // Copy compiled JS runtime into plugin/runtime/ (skip .js.map files) so `npx antigravity-hands install`
+    // remains 100% self-contained even after npm cleans ephemeral npx temp caches.
+    fs.mkdirSync(stagingRuntimeDir, { recursive: true });
+    fs.cpSync(path.join(PACKAGE_ROOT, "dist"), stagingDistDir, {
+      recursive: true,
+      filter: (src) => !src.endsWith(".map"),
+    });
+    fs.copyFileSync(
+      path.join(PACKAGE_ROOT, "package.json"),
+      path.join(stagingRuntimeDir, "package.json")
+    );
+
+    // Resolve local native driver, download verified prebuilt binary, or preserve existing installed driver
+    const located = locateDriverBinary();
+    const existingInstalledBin = path.join(finalBinDir, located.binaryName);
+
+    if (located.resolvedPath) {
+      const stagedBin = path.join(stagingBinDir, located.binaryName);
+      installExecutableFile(fs.readFileSync(located.resolvedPath), stagedBin);
+      driverPath = path.join(finalBinDir, located.binaryName);
+      driverSource = "local";
+    } else if (options.allowDownload !== false) {
+      try {
+        await downloadPrebuiltDriver({ destDir: stagingBinDir });
+        driverPath = path.join(finalBinDir, located.binaryName);
+        driverSource = "downloaded";
+      } catch (err) {
+        downloadError = err instanceof Error ? err.message : String(err);
+        if (fs.existsSync(existingInstalledBin)) {
+          const stagedBin = path.join(stagingBinDir, located.binaryName);
+          installExecutableFile(fs.readFileSync(existingInstalledBin), stagedBin);
+          driverPath = existingInstalledBin;
+          driverSource = "local";
+        }
+      }
+    } else if (fs.existsSync(existingInstalledBin)) {
+      const stagedBin = path.join(stagingBinDir, located.binaryName);
+      installExecutableFile(fs.readFileSync(existingInstalledBin), stagedBin);
+      driverPath = existingInstalledBin;
+      driverSource = "local";
+    }
+
+    // Use concise MCP key "cua" so Antigravity namespaces tools cleanly as antigravity-hands_cua/hands_*
+    const mcpConfig = {
+      mcpServers: {
+        cua: {
+          command: nodeExec,
+          args: [finalCliEntry, "mcp"],
+        },
+      },
+    };
+    fs.writeFileSync(
+      path.join(stagingDir, "mcp_config.json"),
+      JSON.stringify(mcpConfig, null, 2) + "\n",
+      "utf8"
+    );
+
+    const hooksConfig = {
+      "antigravity-hands-cleanup": {
+        Stop: [
+          {
+            type: "command",
+            command: `${quoteShellArg(nodeExec)} ${quoteShellArg(finalCliEntry)} hook stop`,
+            timeout: 5,
+          },
+        ],
+      },
+    };
+    fs.writeFileSync(
+      path.join(stagingDir, "hooks.json"),
+      JSON.stringify(hooksConfig, null, 2) + "\n",
+      "utf8"
+    );
+
+    // Wire Antigravity Desktop App native sidecar (Hands Live Console) with resolved Node + runtime CLI path
+    const sidecarDir = path.join(stagingDir, "sidecars", "hands_console");
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    const sidecarConfig = {
+      command: nodeExec,
+      args: [finalCliEntry, "sidecar"],
+      restart_policy: "always",
+      display_name: "Hands Live Console",
+      description:
+        "Live Computer Use viewport, Set-of-Marks visual inspector, action timeline, window switcher, and one-click Emergency Stop for Antigravity Desktop App.",
+      has_web_ui: true,
+      ui_config: {
+        display_name: "Hands Live Console",
+        views: [
+          {
+            title: "Hands Live Console",
+            path: "/ui.html",
+            entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+          },
+        ],
+      },
+    };
+    fs.writeFileSync(
+      path.join(sidecarDir, "sidecar.json"),
+      JSON.stringify(sidecarConfig, null, 2) + "\n",
+      "utf8"
+    );
+
+    // Atomic swap with rollback so a failed download/copy never destroys an existing working plugin
+    const hadExisting = fs.existsSync(targetDir);
+    if (hadExisting) {
+      fs.renameSync(targetDir, backupDir);
+    }
     try {
-      const dl = await downloadPrebuiltDriver({ destDir: runtimeBinDir });
-      driverPath = dl.binaryPath;
-      driverSource = "downloaded";
-    } catch (err) {
-      downloadError = err instanceof Error ? err.message : String(err);
+      fs.renameSync(stagingDir, targetDir);
+    } catch (swapErr) {
+      if (hadExisting && fs.existsSync(backupDir) && !fs.existsSync(targetDir)) {
+        try {
+          fs.renameSync(backupDir, targetDir);
+        } catch {
+          // ignore rollback error
+        }
+      }
+      throw swapErr;
+    }
+    if (hadExisting && fs.existsSync(backupDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+  } finally {
+    if (fs.existsSync(stagingDir)) {
+      fs.rmSync(stagingDir, { recursive: true, force: true });
     }
   }
 
-  // Use concise MCP key "cua" so Antigravity namespaces tools cleanly as antigravity-hands_cua/hands_*
-  const mcpConfig = {
-    mcpServers: {
-      cua: {
-        command: nodeExec,
-        args: [cliEntry, "mcp"],
-      },
-    },
-  };
-  fs.writeFileSync(
-    path.join(targetDir, "mcp_config.json"),
-    JSON.stringify(mcpConfig, null, 2) + "\n",
-    "utf8"
-  );
-
-  const hooksConfig = {
-    "antigravity-hands-cleanup": {
-      Stop: [
-        {
-          type: "command",
-          command: `"${nodeExec}" "${cliEntry}" hook stop`,
-          timeout: 5,
-        },
-      ],
-    },
-  };
-  fs.writeFileSync(
-    path.join(targetDir, "hooks.json"),
-    JSON.stringify(hooksConfig, null, 2) + "\n",
-    "utf8"
-  );
-
-  // Wire Antigravity Desktop App native sidecar (Hands Live Console) with resolved Node + runtime CLI path
-  const sidecarDir = path.join(targetDir, "sidecars", "hands_console");
-  fs.mkdirSync(sidecarDir, { recursive: true });
-  const sidecarConfig = {
-    command: nodeExec,
-    args: [cliEntry, "sidecar"],
-    restart_policy: "always",
-    display_name: "Hands Live Console",
-    description:
-      "Live Computer Use viewport, Set-of-Marks visual inspector, action timeline, window switcher, and one-click Emergency Stop for Antigravity Desktop App.",
-    has_web_ui: true,
-    ui_config: {
-      display_name: "Hands Live Console",
-      views: [
-        {
-          title: "Hands Live Console",
-          path: "/ui.html",
-          entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
-        },
-      ],
-    },
-  };
-  fs.writeFileSync(
-    path.join(sidecarDir, "sidecar.json"),
-    JSON.stringify(sidecarConfig, null, 2) + "\n",
-    "utf8"
-  );
-
   return {
     targetDir,
-    cliEntry,
+    cliEntry: finalCliEntry,
     driverPath,
     driverSource,
     downloadError,
@@ -175,10 +244,16 @@ export async function runDoctor(options?: { showReport?: boolean }): Promise<num
   console.log("Antigravity Hands — Doctor\n");
   console.log(`Node.js:          ${process.version} (${process.platform}/${process.arch})`);
   console.log(`Package root:     ${PACKAGE_ROOT}`);
-  const sidecarManifest = path.join(globalDir, "sidecars", "hands_console", "sidecar.json");
+  const globalSidecarManifest = path.join(globalDir, "sidecars", "hands_console", "sidecar.json");
+  const workspaceSidecarManifest = path.join(workspaceDir, "sidecars", "hands_console", "sidecar.json");
+  const sidecarStatus = fs.existsSync(globalSidecarManifest)
+    ? "Hands Live Console (enabled, global)"
+    : fs.existsSync(workspaceSidecarManifest)
+      ? "Hands Live Console (enabled, workspace)"
+      : "not installed";
   console.log(`Global plugin:    ${fs.existsSync(globalDir) ? `installed (${globalDir})` : "not installed"}`);
   console.log(`Workspace plugin: ${fs.existsSync(workspaceDir) ? `installed (${workspaceDir})` : "not installed"}`);
-  console.log(`App Sidecar:      ${fs.existsSync(sidecarManifest) ? "Hands Live Console (enabled)" : "not installed"}`);
+  console.log(`App Sidecar:      ${sidecarStatus}`);
   console.log(
     `Native driver:    ${effectiveDriver ?? `MISSING (${driverLoc.binaryName})`}`
   );

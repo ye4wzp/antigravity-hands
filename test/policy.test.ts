@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
-import { SafetyPolicyEngine } from "../src/safety/policy.js";
+import { loadSafetyConfig, SafetyPolicyEngine } from "../src/safety/policy.js";
 import type { AxNode, AxSnapshotResult } from "../src/types.js";
 
 function makeNode(overrides: Partial<AxNode> = {}): AxNode {
@@ -65,5 +68,39 @@ describe("SafetyPolicyEngine", () => {
     assert.equal(policy.checkElement(cnPayBtn).allowed, false);
     assert.equal(policy.checkElement(safeBtn).allowed, true);
     assert.equal(policy.checkElement(sendBtn, { allowDestructive: true }).allowed, true);
+  });
+
+  it("blocks versioned credential app prefixes, bundle IDs, underscore destructive tokens, pressable AXGroups, and validates config JSON", () => {
+    assert.equal(policy.checkApp("1Password 7").allowed, false);
+    assert.equal(policy.checkApp("Bitwarden Desktop").allowed, false);
+    assert.equal(policy.checkApp("com.1password.1password").allowed, false);
+    assert.equal(policy.checkApp("Microsoft Word").allowed, true);
+
+    assert.equal(policy.checkElement(makeNode({ label: "delete_all" })).allowed, false);
+    assert.equal(policy.checkElement(makeNode({ label: "information" })).allowed, true);
+    assert.equal(
+      policy.checkElement(makeNode({ role: "AXGroup", label: "Delete Item", actions: ["AXPress"] }))
+        .allowed,
+      false
+    );
+
+    const cfgClone = policy.getConfig();
+    cfgClone.blockedApps.push("FakeInjectedApp");
+    assert.equal(policy.checkApp("FakeInjectedApp").allowed, true);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-pol-"));
+    try {
+      const badJson = path.join(tmpDir, "bad.json");
+      fs.writeFileSync(badJson, "{not-json");
+      assert.ok(Array.isArray(loadSafetyConfig(badJson).blockedApps));
+
+      const wrongTypes = path.join(tmpDir, "wrong.json");
+      fs.writeFileSync(wrongTypes, JSON.stringify({ blockedApps: "nope", allowedApps: [123, "Notes"] }));
+      const loaded = loadSafetyConfig(wrongTypes);
+      assert.ok(loaded.blockedApps.includes("1Password"));
+      assert.deepEqual(loaded.allowedApps, ["Notes"]);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

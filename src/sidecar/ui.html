@@ -1224,7 +1224,8 @@
         }
 
         async function apiGet(path) {
-          const res = await fetch(withToken(path));
+          const headers = token ? { "X-Sidecar-Token": token } : {};
+          const res = await fetch(withToken(path), { headers });
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
           return data;
@@ -1235,7 +1236,8 @@
             .replace(/&/g, "&amp;")
             .replace(/</g, "&lt;")
             .replace(/>/g, "&gt;")
-            .replace(/"/g, "&quot;");
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
         }
 
         function fmtTime(iso) {
@@ -1536,9 +1538,9 @@
                     <div class="win-title">${escapeHtml(w.title || `#${w.window_id}`)}</div>
                   </div>
                   <div class="win-btns">
-                    <button class="btn-live-on" data-watch-app="${escapeHtml(w.app)}" data-watch-wid="${w.window_id}" title="Stream this window in real-time without focusing it">Watch</button>
-                    <button data-focus-app="${escapeHtml(w.app)}" data-focus-wid="${w.window_id}">Focus</button>
-                    <button class="btn-accent" data-snap-app="${escapeHtml(w.app)}" data-snap-wid="${w.window_id}">Snap SoM</button>
+                    <button class="btn-live-on" data-watch-app="${escapeHtml(w.app)}" data-watch-wid="${Number(w.window_id) || 0}" title="Stream this window in real-time without focusing it">Watch</button>
+                    <button data-focus-app="${escapeHtml(w.app)}" data-focus-wid="${Number(w.window_id) || 0}">Focus</button>
+                    <button class="btn-accent" data-snap-app="${escapeHtml(w.app)}" data-snap-wid="${Number(w.window_id) || 0}">Snap SoM</button>
                   </div>
                 </div>`
               )
@@ -1607,14 +1609,14 @@
             el("diagAnomalies").innerHTML = anomalies
               .map(([k, v]) => {
                 const isErr = k === "hard_error" || k === "focus_mismatch" || k === "emergency_stop" || k === "driver_exit";
-                return `<span class="anomaly-chip ${isErr ? "err" : ""}">${escapeHtml(k)}: ${v}</span>`;
+                return `<span class="anomaly-chip ${isErr ? "err" : ""}">${escapeHtml(k)}: ${escapeHtml(v)}</span>`;
               })
               .join("");
           }
 
           const issues = Array.isArray(diag.recent_issues) ? diag.recent_issues : [];
           if (issues.length === 0) {
-            el("issueList").innerHTML = `<div class="empty-hint">No warnings or errors recorded in the last ${diag.window_hours || diagHours}h.</div>`;
+            el("issueList").innerHTML = `<div class="empty-hint">No warnings or errors recorded in the last ${escapeHtml(diag.window_hours || diagHours)}h.</div>`;
           } else {
             el("issueList").innerHTML = issues
               .map((ev) => {

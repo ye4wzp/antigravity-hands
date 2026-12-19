@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -8,41 +9,136 @@ interface StopHookPayload {
   terminationReason?: string;
 }
 
-const PID_FILE_PREFIX = "antigravity-hands-driver-";
-const PID_FILE_SUFFIX = ".pid";
+const PID_FILE_RE = /^antigravity-hands-driver-(\d+)\.pid$/;
 
 /**
- * Sends SIGUSR1 directly to any live native driver processes on Unix so their
- * active HUD hides and held modifier keys release in <1ms with zero spawn cost.
+ * Private per-user runtime directory (mode 0700) for native driver PID files,
+ * avoiding world-writable `/tmp` PID-planting and FIFO/symlink attacks.
  */
-export function signalLiveDrivers(): number {
+export function getRuntimeRunDir(): string {
+  const override = process.env.ANTIGRAVITY_HANDS_RUN_DIR?.trim();
+  if (override) return override;
+  return path.join(os.homedir(), ".gemini", "antigravity-hands", "run");
+}
+
+function isLiveDriverProcess(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "EPERM") return false;
+  }
+  try {
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "comm="], {
+      encoding: "utf8",
+      timeout: 500,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return path.basename(out).startsWith("antigravity-hands-driver");
+  } catch {
+    return false;
+  }
+}
+
+function safeReadPidFile(fullPath: string): number | null {
+  try {
+    const st = fs.lstatSync(fullPath);
+    if (!st.isFile() || st.isSymbolicLink() || st.size > 32) return null;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+      return null;
+    }
+    const flags =
+      fs.constants.O_RDONLY |
+      (fs.constants.O_NOFOLLOW ?? 0) |
+      (fs.constants.O_NONBLOCK ?? 0);
+    const fd = fs.openSync(fullPath, flags);
+    try {
+      const buf = Buffer.alloc(32);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      const raw = buf.subarray(0, n).toString("utf8").trim();
+      if (!/^\d+$/.test(raw)) return null;
+      const pid = Number.parseInt(raw, 10);
+      return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Removes stale PID files belonging to dead/non-driver processes from the private
+ * runtime directory (and legacy tmpdir entries owned by this user).
+ */
+export function sweepStalePidFiles(runDir = getRuntimeRunDir()): number {
+  if (process.platform === "win32") return 0;
+  let removed = 0;
+  let entries: string[];
+  try {
+    const dirSt = fs.lstatSync(runDir);
+    if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) return 0;
+    if (typeof process.getuid === "function" && dirSt.uid !== process.getuid()) return 0;
+    entries = fs.readdirSync(runDir);
+  } catch {
+    return 0;
+  }
+  for (const name of entries) {
+    const m = PID_FILE_RE.exec(name);
+    if (!m) continue;
+    const fullPath = path.join(runDir, name);
+    const expectedPid = Number.parseInt(m[1]!, 10);
+    const pid = safeReadPidFile(fullPath);
+    if (pid === null || pid !== expectedPid || !isLiveDriverProcess(pid)) {
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (typeof process.getuid !== "function" || st.uid === process.getuid()) {
+          fs.rmSync(fullPath, { force: true });
+          removed += 1;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return removed;
+}
+
+/**
+ * Sends SIGUSR1 directly to verified live native driver processes on Unix so their
+ * active HUD hides, in-flight input halts, and held modifier keys release in <1ms.
+ */
+export function signalLiveDrivers(runDir = getRuntimeRunDir()): number {
   if (process.platform === "win32") return 0;
 
   let signaled = 0;
-  const tmpDir = os.tmpdir();
   let entries: string[];
   try {
-    entries = fs.readdirSync(tmpDir);
+    const dirSt = fs.lstatSync(runDir);
+    if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) return 0;
+    if (typeof process.getuid === "function" && dirSt.uid !== process.getuid()) return 0;
+    entries = fs.readdirSync(runDir);
   } catch {
     return 0;
   }
 
   for (const name of entries) {
-    if (!name.startsWith(PID_FILE_PREFIX) || !name.endsWith(PID_FILE_SUFFIX)) {
+    const m = PID_FILE_RE.exec(name);
+    if (!m) continue;
+    const expectedPid = Number.parseInt(m[1]!, 10);
+    const fullPath = path.join(runDir, name);
+    const pid = safeReadPidFile(fullPath);
+    if (pid === null || pid !== expectedPid || !isLiveDriverProcess(pid)) {
+      try {
+        fs.rmSync(fullPath, { force: true });
+      } catch {
+        // ignore
+      }
       continue;
     }
-    const fullPath = path.join(tmpDir, name);
     try {
-      const raw = fs.readFileSync(fullPath, "utf8").trim();
-      const pid = Number.parseInt(raw, 10);
-      if (!Number.isFinite(pid) || pid <= 0) {
-        fs.rmSync(fullPath, { force: true });
-        continue;
-      }
       process.kill(pid, "SIGUSR1");
       signaled++;
     } catch {
-      // Stale PID file from an exited driver — remove cleanly
       try {
         fs.rmSync(fullPath, { force: true });
       } catch {

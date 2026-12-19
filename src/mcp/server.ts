@@ -20,11 +20,12 @@ import { SnapshotStore } from "../engine/snapshot.js";
 import { SafetyPolicyEngine, loadSafetyConfig } from "../safety/policy.js";
 import { formatAuditOneLiner } from "../diagnostics/audit.js";
 import { StdioDriverClient } from "../driver/client.js";
+import { getPackageVersion } from "../driver/locator.js";
 import { TelemetryStore } from "../sidecar/telemetry.js";
 import type { JsonRpcRequest } from "./protocol.js";
 
 export const SERVER_NAME = "antigravity-hands";
-export const SERVER_VERSION = "0.8.2";
+export const SERVER_VERSION = getPackageVersion();
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 interface ToolDef {
@@ -96,6 +97,7 @@ const TOOL_DEFINITIONS: ToolDef[] = [
           enum: ["auto", "ax", "ocr", "both"],
           description: "Observation strategy (default 'auto').",
         },
+        include_ocr: { type: "boolean", description: "Shorthand for mode='both' when mode is omitted." },
         min_ax_nodes: { type: "number", description: "Auto-trigger OCR fallback if AX has fewer nodes (default 5)." },
         max_depth: { type: "number" },
         max_nodes: { type: "number" },
@@ -361,7 +363,11 @@ export class HandsMcpServer {
       case "notifications/initialized":
       case "notifications/cancelled":
         if (req.method === "notifications/cancelled") {
-          await this.driver.call("release_keys").catch(() => undefined);
+          const shouldRelease =
+            !(this.driver instanceof StdioDriverClient) || this.driver.hasRunningProcess();
+          if (shouldRelease) {
+            await this.driver.call("release_keys", undefined, 1000).catch(() => undefined);
+          }
         }
         return undefined;
       case "ping":
@@ -423,22 +429,32 @@ export class HandsMcpServer {
             app: args.app,
             include_minimized: includeMinimized,
           });
+          // Redact window titles of protected credential apps so secrets in titles aren't leaked
+          const sanitized: ListWindowsResult = {
+            ...res,
+            windows: res.windows.map((w) =>
+              this.safety.checkApp(w.app).allowed ? w : { ...w, title: "[protected]" }
+            ),
+          };
           if (args.json) {
-            return this.textResult(JSON.stringify(res));
+            return this.textResult(JSON.stringify(sanitized));
           }
-          return this.textResult(formatWindowsCompact(res));
+          return this.textResult(formatWindowsCompact(sanitized));
         }
 
         case "hands_focus_app": {
           const start = Date.now();
           this.engine.assertCanMutate("focus_app");
-          this.safety.assertAppAllowed(args.app as string | undefined);
+          this.engine.assertAppAllowedWithRuntime(args.app as string | undefined);
           const res = await this.driver.call<FocusAppResult>("focus_app", {
             app: args.app,
             pid: args.pid,
             window_id: args.window_id,
             launch: args.launch ?? true,
           });
+          if (res.app) {
+            this.engine.assertAppAllowedWithRuntime(res.app);
+          }
           this.telemetry.recordEvent({
             tool: "hands_focus_app",
             mode: "foreground",
@@ -479,12 +495,15 @@ export class HandsMcpServer {
         }
 
         case "hands_ocr": {
-          this.safety.assertAppAllowed(args.app as string | undefined);
+          this.engine.assertAppAllowedWithRuntime(args.app as string | undefined);
           const ocr = await this.driver.call<OcrResult>("ocr", {
             app: args.app,
             window_id: args.window_id,
             languages: args.languages ?? ["zh-Hans", "zh-Hant", "en-US"],
           });
+          if (ocr.app) {
+            this.engine.assertAppAllowedWithRuntime(ocr.app);
+          }
           const compact = ocr.lines
             .map((l) => `${JSON.stringify(l.text)} @(${Math.round(l.center.x)},${Math.round(l.center.y)})`)
             .join("\n");
@@ -543,8 +562,15 @@ export class HandsMcpServer {
         }
 
         case "hands_type_text": {
+          if (typeof args.text !== "string") {
+            throw new HandsError({
+              code: "internal_error",
+              message: "hands_type_text requires a string `text` argument.",
+              retryable: false,
+            });
+          }
           const res = await this.engine.typeText({
-            text: String(args.text ?? ""),
+            text: args.text,
             ref: args.ref as string | undefined,
             snapshot_id: args.snapshot_id as string | undefined,
             app: args.app as string | undefined,
@@ -575,11 +601,20 @@ export class HandsMcpServer {
         }
 
         case "hands_scroll": {
+          const sx = Number(args.x);
+          const sy = Number(args.y);
+          if (!Number.isFinite(sx) || !Number.isFinite(sy)) {
+            throw new HandsError({
+              code: "internal_error",
+              message: "hands_scroll requires finite numeric `x` and `y` coordinates.",
+              retryable: false,
+            });
+          }
           const res = await this.engine.scrollTarget({
             app: args.app as string | undefined,
             window_id: args.window_id as number | undefined,
-            x: Number(args.x),
-            y: Number(args.y),
+            x: sx,
+            y: sy,
             delta_x: args.delta_x as number | undefined,
             delta_y: args.delta_y as number | undefined,
             repeat: args.repeat as number | undefined,
@@ -590,13 +625,24 @@ export class HandsMcpServer {
         }
 
         case "hands_drag": {
+          const x1 = Number(args.x1);
+          const y1 = Number(args.y1);
+          const x2 = Number(args.x2);
+          const y2 = Number(args.y2);
+          if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2)) {
+            throw new HandsError({
+              code: "internal_error",
+              message: "hands_drag requires finite numeric `x1`, `y1`, `x2`, `y2` coordinates.",
+              retryable: false,
+            });
+          }
           const res = await this.engine.dragTarget({
             app: args.app as string | undefined,
             window_id: args.window_id as number | undefined,
-            x1: Number(args.x1),
-            y1: Number(args.y1),
-            x2: Number(args.x2),
-            y2: Number(args.y2),
+            x1,
+            y1,
+            x2,
+            y2,
             duration_ms: args.duration_ms as number | undefined,
             prefer_background: args.prefer_background as boolean | undefined,
           });

@@ -283,7 +283,7 @@ enum WindowManager {
             for item in items where item.pathExtension.lowercased() == "app" {
                 let fileName = item.deletingPathExtension().lastPathComponent.lowercased()
                 let displayName = fm.displayName(atPath: item.path)
-                    .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored])
+                    .replacingOccurrences(of: ".app", with: "", options: [.caseInsensitive, .anchored, .backwards])
                     .lowercased()
                 let names = [fileName, displayName]
                 if matchesQuery(names: names, queries: queries, exact: true) {
@@ -373,7 +373,7 @@ enum WindowManager {
                         }
                     }
                 }
-                let toRaise = targeted.isEmpty ? axWindows : targeted
+                let toRaise = (windowId != nil) ? targeted : (targeted.isEmpty ? axWindows : targeted)
                 for w in toRaise {
                     var minRef: CFTypeRef?
                     if AXUIElementCopyAttributeValue(w, kAXMinimizedAttribute as CFString, &minRef) == .success,
@@ -393,7 +393,7 @@ enum WindowManager {
 
         // Step 4: If still no on-screen window (e.g. closed main window like WPS / Finder / Safari),
         // reopen via bundle URL (equivalent to clicking the Dock icon)
-        if fresh == nil {
+        if fresh == nil && launch {
             if let bundleURL = running.bundleURL {
                 try? openViaLaunchServices(appName: target.app, bundleURL: bundleURL)
                 relaunched = true
@@ -456,6 +456,8 @@ enum WindowManager {
     private static func openViaLaunchServices(appName: String, bundleURL: URL?) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         if let url = bundleURL {
             proc.arguments = [url.path]
         } else {
@@ -473,11 +475,28 @@ enum WindowManager {
         let frontPid = front.map { Int($0.processIdentifier) }
         var frontWindowId: Int? = nil
         if let fpid = frontPid {
-            // CGWindowListCopyWindowInfo returns on-screen windows in front-to-back z-order;
-            // the first layer-0 visible window owned by frontmostApplication is the active window.
-            let onScreen = listWindows(appFilter: nil, includeMinimized: false).windows
-            if let topWin = onScreen.first(where: { $0.pid == fpid }) {
-                frontWindowId = topWin.window_id
+            // Prefer the genuinely focused/main AX window (avoids returning a floating PiP,
+            // popover, or other-monitor window that happens to sit first in CGWindowList z-order).
+            if Permissions.hasAccessibility(), let fpid32 = Int32(exactly: fpid) {
+                let appEl = AXUIElementCreateApplication(fpid32)
+                for attr in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+                    var winRef: CFTypeRef?
+                    if AXUIElementCopyAttributeValue(appEl, attr as CFString, &winRef) == .success,
+                       let el = winRef,
+                       CFGetTypeID(el) == AXUIElementGetTypeID() {
+                        var cgWid: CGWindowID = 0
+                        if _AXUIElementGetWindow(el as! AXUIElement, &cgWid) == .success, cgWid > 0 {
+                            frontWindowId = Int(cgWid)
+                            break
+                        }
+                    }
+                }
+            }
+            if frontWindowId == nil {
+                let onScreen = listWindows(appFilter: nil, includeMinimized: false).windows
+                if let topWin = onScreen.first(where: { $0.pid == fpid }) {
+                    frontWindowId = topWin.window_id
+                }
             }
         }
         let loc = CGEvent(source: nil)?.location

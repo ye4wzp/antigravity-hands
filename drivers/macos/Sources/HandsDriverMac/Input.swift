@@ -106,8 +106,9 @@ enum InputEngine {
             return BackgroundTarget(pid: pid_t(resolved.pid), windowId: wid, windowFrame: frame)
         }
 
-        if let directPid = pid, directPid > 0 {
-            return BackgroundTarget(pid: pid_t(directPid), windowId: windowId, windowFrame: nil)
+        if let directPid = pid, directPid > 0, let pid32 = Int32(exactly: directPid),
+           (kill(pid32, 0) == 0 || errno == EPERM) {
+            return BackgroundTarget(pid: pid32, windowId: windowId, windowFrame: nil)
         }
 
         throw DriverError.windowNotFound(
@@ -131,7 +132,7 @@ enum InputEngine {
         let cgButton: CGMouseButton = isRight ? .right : .left
         let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
         let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
-        let count = max(1, clickCount)
+        let count = max(1, min(10, clickCount))
 
         if let bg = backgroundTarget {
             let groupId = WindowEventBridge.clickGroupID()
@@ -223,8 +224,9 @@ enum InputEngine {
 
         let start = CGPoint(x: x1, y: y1)
         let end = CGPoint(x: x2, y: y2)
-        let steps = max(8, min(40, durationMs / 15))
-        let stepDelay = Double(max(60, durationMs)) / 1000.0 / Double(steps)
+        let clampedDuration = max(60, min(15_000, durationMs))
+        let steps = max(8, min(40, clampedDuration / 15))
+        let stepDelay = Double(clampedDuration) / 1000.0 / Double(steps)
 
         if let bg = backgroundTarget {
             let groupId = WindowEventBridge.clickGroupID()
@@ -232,11 +234,10 @@ enum InputEngine {
             Thread.sleep(forTimeInterval: 0.012)
             let routed = postBackgroundMouse(.leftMouseDown, at: start, button: .left, clickState: 1, clickGroupId: groupId, target: bg)
             var released = false
-            var completed = false
+            var lastPt = start
             defer {
                 if !released {
-                    let releasePt = completed ? end : start
-                    _ = postBackgroundMouse(.leftMouseUp, at: releasePt, button: .left, clickState: 1, clickGroupId: groupId, target: bg)
+                    _ = postBackgroundMouse(.leftMouseUp, at: lastPt, button: .left, clickState: 1, clickGroupId: groupId, target: bg)
                 }
             }
 
@@ -244,16 +245,17 @@ enum InputEngine {
                 try SafetyGuard.shared.checkNotStopped()
                 let t = Double(i) / Double(steps)
                 let cur = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+                lastPt = cur
                 _ = postBackgroundMouse(.leftMouseDragged, at: cur, button: .left, clickState: 1, clickGroupId: groupId, target: bg)
                 Thread.sleep(forTimeInterval: stepDelay)
             }
 
-            completed = true
+            lastPt = end
             _ = postBackgroundMouse(.leftMouseUp, at: end, button: .left, clickState: 1, clickGroupId: groupId, target: bg)
             released = true
             return SimpleOKDTO(
                 ok: true,
-                detail: "BG dragged to (\(Int(x2)), \(Int(y2))) -> pid:\(bg.pid)",
+                detail: "BG dragged to (\(Int(x2.rounded())), \(Int(y2.rounded()))) -> pid:\(bg.pid)",
                 delivery: routed ? "background_window_pid" : "background_pid"
             )
         }
@@ -263,12 +265,11 @@ enum InputEngine {
         postMouse(.leftMouseDown, at: start, button: .left, clickState: 1)
 
         var released = false
-        var completed = false
+        var lastPt = start
         defer {
             if !released {
-                let releasePt = completed ? end : start
-                SafetyGuard.shared.markSyntheticCursor(releasePt)
-                postMouse(.leftMouseUp, at: releasePt, button: .left, clickState: 1)
+                SafetyGuard.shared.markSyntheticCursor(lastPt)
+                postMouse(.leftMouseUp, at: lastPt, button: .left, clickState: 1)
             }
         }
 
@@ -276,16 +277,17 @@ enum InputEngine {
             try SafetyGuard.shared.checkNotStopped()
             let t = Double(i) / Double(steps)
             let cur = CGPoint(x: x1 + (x2 - x1) * t, y: y1 + (y2 - y1) * t)
+            lastPt = cur
             SafetyGuard.shared.markSyntheticCursor(cur)
             postMouse(.leftMouseDragged, at: cur, button: .left, clickState: 1)
             Thread.sleep(forTimeInterval: stepDelay)
         }
 
-        completed = true
+        lastPt = end
         SafetyGuard.shared.markSyntheticCursor(end)
         postMouse(.leftMouseUp, at: end, button: .left, clickState: 1)
         released = true
-        return SimpleOKDTO(ok: true, detail: "Dragged to (\(Int(x2)), \(Int(y2)))", delivery: "foreground")
+        return SimpleOKDTO(ok: true, detail: "Dragged to (\(Int(x2.rounded())), \(Int(y2.rounded())))", delivery: "foreground")
     }
 
     static func scroll(
@@ -339,14 +341,16 @@ enum InputEngine {
         for i in 0..<count {
             try SafetyGuard.shared.checkNotStopped()
             SafetyGuard.shared.markSyntheticCursor(pt)
+            let src = cleanEventSource()
             if let event = CGEvent(
-                scrollWheelEvent2Source: nil,
+                scrollWheelEvent2Source: src,
                 units: .pixel,
                 wheelCount: 2,
-                wheel1: Int32(deltaY),
-                wheel2: Int32(deltaX),
+                wheel1: Int32(clamping: deltaY),
+                wheel2: Int32(clamping: deltaX),
                 wheel3: 0
             ) {
+                event.flags = []
                 event.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
                 event.post(tap: .cghidEventTap)
             }
@@ -370,6 +374,12 @@ enum InputEngine {
         try Permissions.requireAccessibility()
         try SafetyGuard.shared.checkNotStopped()
 
+        if backgroundTarget != nil && method == "clipboard" {
+            throw DriverError.unsupported("Clipboard paste cannot be delivered in background mode; set prefer_background=false.")
+        }
+
+        let normalizedText = text.replacingOccurrences(of: "\r\n", with: "\n")
+
         if let bg = backgroundTarget, method != "clipboard" {
             if clearFirst {
                 // Use responder document-navigation commands (Cmd+Up -> Cmd+Shift+Down -> Backspace)
@@ -384,7 +394,7 @@ enum InputEngine {
             }
 
             let src = cleanEventSource()
-            for char in text {
+            for char in normalizedText {
                 try SafetyGuard.shared.checkNotStopped()
                 if char == "\n" || char == "\r" {
                     postKey(36, flags: [], keyDown: true, targetPid: bg.pid, source: src)
@@ -401,26 +411,32 @@ enum InputEngine {
                     continue
                 }
                 let units = Array(String(char).utf16)
-                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                    down.flags = []
-                    up.flags = []
-                    down.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
-                    up.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
-                    units.withUnsafeBufferPointer { buf in
-                        down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                        up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                var offset = 0
+                while offset < units.count {
+                    let endIdx = min(units.count, offset + 20)
+                    let chunk = Array(units[offset..<endIdx])
+                    offset = endIdx
+                    if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                       let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                        down.flags = []
+                        up.flags = []
+                        down.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
+                        up.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
+                        chunk.withUnsafeBufferPointer { buf in
+                            down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                            up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                        }
+                        down.postToPid(bg.pid)
+                        Thread.sleep(forTimeInterval: 0.005)
+                        up.postToPid(bg.pid)
                     }
-                    down.postToPid(bg.pid)
-                    Thread.sleep(forTimeInterval: 0.005)
-                    up.postToPid(bg.pid)
                 }
                 Thread.sleep(forTimeInterval: 0.007)
             }
 
             return SimpleOKDTO(
                 ok: true,
-                detail: "BG typed \(text.count) chars via Unicode postToPid -> pid:\(bg.pid)",
+                detail: "BG typed \(normalizedText.count) chars via Unicode postToPid -> pid:\(bg.pid)",
                 delivery: "background_pid"
             )
         }
@@ -444,22 +460,40 @@ enum InputEngine {
             )
         }
 
-        for char in text {
+        for char in normalizedText {
             try SafetyGuard.shared.checkNotStopped()
-            let units = Array(String(char).utf16)
             let src = cleanEventSource()
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-               let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                down.flags = []
-                up.flags = []
-                down.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
-                up.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
-                units.withUnsafeBufferPointer { buf in
-                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+            if char == "\n" || char == "\r" {
+                postKey(36, flags: [], keyDown: true, source: src)
+                postKey(36, flags: [], keyDown: false, source: src)
+                Thread.sleep(forTimeInterval: 0.008)
+                continue
+            }
+            if char == "\t" {
+                postKey(48, flags: [], keyDown: true, source: src)
+                postKey(48, flags: [], keyDown: false, source: src)
+                Thread.sleep(forTimeInterval: 0.008)
+                continue
+            }
+            let units = Array(String(char).utf16)
+            var offset = 0
+            while offset < units.count {
+                let endIdx = min(units.count, offset + 20)
+                let chunk = Array(units[offset..<endIdx])
+                offset = endIdx
+                if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                    down.flags = []
+                    up.flags = []
+                    down.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
+                    up.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
+                    chunk.withUnsafeBufferPointer { buf in
+                        down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                        up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                    }
+                    down.post(tap: .cghidEventTap)
+                    up.post(tap: .cghidEventTap)
                 }
-                down.post(tap: .cghidEventTap)
-                up.post(tap: .cghidEventTap)
             }
             Thread.sleep(forTimeInterval: 0.008)
         }
@@ -620,7 +654,8 @@ enum InputEngine {
         target: BackgroundTarget,
         source: CGEventSource?
     ) {
-        let stepCount = max(1, min(8, max(abs(deltaX), abs(deltaY)) / 40))
+        let maxMag = max(deltaX.magnitude, deltaY.magnitude)
+        let stepCount = Int(min(UInt(8), max(UInt(1), maxMag / 40)))
         var emittedX = 0
         var emittedY = 0
 
@@ -629,8 +664,8 @@ enum InputEngine {
                 scrollWheelEvent2Source: source,
                 units: .pixel,
                 wheelCount: 2,
-                wheel1: Int32(wheelY),
-                wheel2: Int32(wheelX),
+                wheel1: Int32(clamping: wheelY),
+                wheel2: Int32(clamping: wheelX),
                 wheel3: 0
             ) else { return nil }
             ev.location = point
@@ -664,8 +699,35 @@ enum InputEngine {
     }
 
     private static func pasteViaLosslessClipboard(_ text: String) throws {
+        try SafetyGuard.shared.checkNotStopped()
         var savedItems: [[NSPasteboard.PasteboardType: Data]] = []
         var expectedChangeCount = 0
+        var wroteClipboard = false
+        var pasted = false
+
+        defer {
+            if wroteClipboard {
+                if pasted {
+                    // Give Chromium/Electron renderer processes enough time (200ms) to consume the paste.
+                    Thread.sleep(forTimeInterval: 0.20)
+                }
+                DispatchQueue.main.sync {
+                    let pb = NSPasteboard.general
+                    guard pb.changeCount == expectedChangeCount else { return }
+                    pb.clearContents()
+                    if !savedItems.isEmpty {
+                        let restored = savedItems.map { dict -> NSPasteboardItem in
+                            let item = NSPasteboardItem()
+                            for (type, data) in dict {
+                                item.setData(data, forType: type)
+                            }
+                            return item
+                        }
+                        pb.writeObjects(restored)
+                    }
+                }
+            }
+        }
 
         DispatchQueue.main.sync {
             let pb = NSPasteboard.general
@@ -683,31 +745,19 @@ enum InputEngine {
                 }
             }
             pb.clearContents()
-            pb.setString(text, forType: .string)
+            let newItem = NSPasteboardItem()
+            newItem.setString(text, forType: .string)
+            newItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+            pb.writeObjects([newItem])
             expectedChangeCount = pb.changeCount
+            wroteClipboard = true
         }
 
-        // Allow macOS pboard daemon IPC to commit before Cmd+V, then give Chromium/Electron
-        // renderer processes enough time (200ms) to consume the paste before restoring the old clipboard.
+        // Allow macOS pboard daemon IPC to commit before Cmd+V.
         Thread.sleep(forTimeInterval: 0.05)
+        try SafetyGuard.shared.checkNotStopped()
         _ = try hotkey(keys: ["cmd", "v"])
-        Thread.sleep(forTimeInterval: 0.20)
-
-        DispatchQueue.main.sync {
-            let pb = NSPasteboard.general
-            guard pb.changeCount == expectedChangeCount else { return }
-            pb.clearContents()
-            if !savedItems.isEmpty {
-                let restored = savedItems.map { dict -> NSPasteboardItem in
-                    let item = NSPasteboardItem()
-                    for (type, data) in dict {
-                        item.setData(data, forType: type)
-                    }
-                    return item
-                }
-                pb.writeObjects(restored)
-            }
-        }
+        pasted = true
     }
 
     private static func cleanEventSource() -> CGEventSource? {
@@ -739,7 +789,8 @@ enum InputEngine {
     }
 
     private static func postMouse(_ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64) {
-        if let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button) {
+        if let ev = CGEvent(mouseEventSource: cleanEventSource(), mouseType: type, mouseCursorPosition: point, mouseButton: button) {
+            ev.flags = []
             ev.setIntegerValueField(.eventSourceUserData, value: SafetyGuard.syntheticEventTag)
             if clickState > 0 {
                 ev.setIntegerValueField(.mouseEventClickState, value: clickState)

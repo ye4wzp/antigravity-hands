@@ -128,8 +128,13 @@ final class SafetyGuard {
         lock.unlock()
 
         let syncMonitors = {
-            if visible {
-                self.installMonitorsOnMainThreadLocked(installMouseMonitor: allowMouseYield)
+            self.lock.lock()
+            let curVisible = self.hudVisible
+            let curMouse = self.allowMouseYield
+            let curStopped = self.emergencyStopped
+            self.lock.unlock()
+            if curVisible && !curStopped {
+                self.installMonitorsOnMainThreadLocked(installMouseMonitor: curMouse)
             } else {
                 self.removeMonitorsOnMainThreadLocked()
             }
@@ -165,16 +170,17 @@ final class SafetyGuard {
 
     func triggerEmergencyStop(reason: String) {
         lock.lock()
-        let wasActive = hudVisible
-        if wasActive {
+        let shouldTrigger = hudVisible && !emergencyStopped
+        if shouldTrigger {
             emergencyStopped = true
         }
         lock.unlock()
 
-        if wasActive {
+        if shouldTrigger {
             InputEngine.releaseAllModifiers()
             fputs("[antigravity-hands] Emergency stop: \(reason)\n", stderr)
             DispatchQueue.main.async {
+                self.removeMonitorsOnMainThreadLocked()
                 HudOverlayController.shared.flashStoppedAndHide(reason: reason)
             }
         }

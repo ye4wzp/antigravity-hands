@@ -6,17 +6,29 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   core-ts:
-    name: TypeScript Core & MCP Tests
-    runs-on: ubuntu-latest
+    name: TypeScript Core & MCP Tests (${{ matrix.os }}, Node ${{ matrix.node }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+        node: [22, 24]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
           cache: npm
-      - run: npm ci || npm install
+      - run: npm ci
       - run: npm run typecheck
       - run: npm test
 
@@ -28,11 +40,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci || npm install
+          cache: npm
+      - run: npm ci
       - run: npm run build:all
-      - name: Smoke test macOS driver health
+      - name: Verify code signature & health response
         run: |
-          printf '{"id":"ci-1","method":"health"}\n' | ./bin/antigravity-hands-driver-macos
+          codesign -v --strict ./bin/antigravity-hands-driver-macos
+          OUT="$(printf '{"id":"ci-1","method":"health"}\n' | ./bin/antigravity-hands-driver-macos)"
+          echo "$OUT"
+          node -e '
+            const pkg = require("./package.json");
+            const res = JSON.parse(process.argv[1]);
+            if (!res.ok || res.id !== "ci-1" || res.result?.driver !== "macos-swift" || res.result?.version !== pkg.version) {
+              console.error("Invalid macOS health response:", res);
+              process.exit(1);
+            }
+          ' "$OUT"
 
   driver-windows:
     name: Windows C# Driver (.NET 8)
@@ -42,19 +65,49 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: Build Windows driver
+      - name: Publish single-file Windows driver
         working-directory: drivers/windows
-        run: dotnet build -c Release
+        run: dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o "$env:RUNNER_TEMP\win-pub"
+      - name: Smoke test standalone single-file exe in empty dir
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "win-empty"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP "win-pub\antigravity-hands-driver-windows.exe") $dir
+          $out = '{"id":"ci-1","method":"health"}' | & (Join-Path $dir "antigravity-hands-driver-windows.exe")
+          Write-Host $out
+          $res = $out | ConvertFrom-Json
+          $pkg = Get-Content package.json -Raw | ConvertFrom-Json
+          if (-not $res.ok -or $res.id -ne "ci-1" -or $res.result.driver -ne "windows-dotnet" -or $res.result.version -ne $pkg.version) {
+            throw "Invalid Windows health response: $out"
+          }
 
   driver-linux:
     name: Linux Rust Driver
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check Linux driver with clippy
+        working-directory: drivers/linux
+        run: cargo clippy --all-targets
       - name: Build Linux driver
         working-directory: drivers/linux
         run: cargo build --release
       - name: Smoke test Linux driver health
         run: |
-          printf '{"id":"ci-1","method":"health"}\n' | ./drivers/linux/target/release/antigravity-hands-driver-linux
+          OUT="$(printf '{"id":"ci-1","method":"health"}\n' | ./drivers/linux/target/release/antigravity-hands-driver-linux)"
+          echo "$OUT"
+          node -e '
+            const pkg = require("./package.json");
+            const res = JSON.parse(process.argv[1]);
+            if (!res.ok || res.id !== "ci-1" || res.result?.driver !== "linux-rust" || res.result?.version !== pkg.version) {
+              console.error("Invalid Linux health response:", res);
+              process.exit(1);
+            }
+          ' "$OUT"

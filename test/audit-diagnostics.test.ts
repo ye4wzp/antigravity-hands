@@ -38,9 +38,34 @@ describe("Runtime Audit Logger & 5 Anomaly Detectors", () => {
             } as T;
           }
           if (method === "ax_snapshot") {
-            // Return 0 AX nodes so mode="auto" triggers ax_fallback_ocr
+            const app = String(params?.app ?? "Google Chrome");
+            if (app === "Notes") {
+              return {
+                app: "Notes",
+                pid: 501,
+                window_id: 315,
+                window_title: "Notes",
+                window_bounds: { x: 0, y: 50, width: 800, height: 600 },
+                nodes: [
+                  {
+                    ref: "@e1",
+                    role: "AXTextArea",
+                    label: "Body",
+                    value: "",
+                    enabled: true,
+                    focused: true,
+                    is_secure: false,
+                    bounds: { x: 20, y: 80, width: 400, height: 200 },
+                    actions: ["AXSetValue"],
+                    path: [0],
+                  },
+                ],
+                truncated: false,
+              } as T;
+            }
+            // Return 0 AX nodes for Chrome so mode="auto" triggers ax_fallback_ocr
             return {
-              app: String(params?.app ?? "Google Chrome"),
+              app,
               pid: 500,
               window_id: 314,
               window_title: "Chrome",
@@ -129,7 +154,8 @@ describe("Runtime Audit Logger & 5 Anomaly Detectors", () => {
         params: { name: "hands_screenshot", arguments: { app: "Google Chrome" } },
       });
 
-      // 4. Trigger script_arg_coerced while ensuring typed secret text is NEVER written to audit log
+      // 4. Official object-form overloads must NOT emit script_arg_coerced; reversed hands.type(ref, text) MUST emit 1,
+      //    while typed secret text is NEVER written to audit log.
       const secretText = "SUPER_SECRET_TEXT_DO_NOT_LOG_987654";
       await server.handleRequest({
         jsonrpc: "2.0",
@@ -142,6 +168,8 @@ describe("Runtime Audit Logger & 5 Anomaly Detectors", () => {
             code: `
               await hands.type({ app: "Google Chrome", window_id: 314, text: "${secretText}" });
               await hands.scroll(400, 400, { app: "Google Chrome", window_id: 314, delta_y: -300, repeat: 2 });
+              await hands.observe({ app: "Notes", mode: "ax" });
+              await hands.type("@e1", "${secretText}");
             `,
           },
         },
@@ -162,7 +190,7 @@ describe("Runtime Audit Logger & 5 Anomaly Detectors", () => {
       assert.equal(summary.anomaly_counts.driver_resource_warn, 1);
       assert.equal(summary.anomaly_counts.ax_fallback_ocr, 1, "only mode=auto ax=0 should emit ax_fallback_ocr");
       assert.ok((summary.anomaly_counts.capture_degraded ?? 0) >= 3);
-      assert.equal(summary.anomaly_counts.script_arg_coerced, 2);
+      assert.equal(summary.anomaly_counts.script_arg_coerced, 1);
       assert.equal(summary.anomaly_counts.focus_mismatch, 1);
       assert.equal(summary.error_ops, 1);
       assert.ok(summary.warn_ops >= 5);
@@ -273,32 +301,154 @@ describe("Runtime Audit Logger & 5 Anomaly Detectors", () => {
         }),
       });
       const { url } = await sidecar.start();
+      const auth = { "X-Sidecar-Token": sidecar.getToken() };
       try {
         // Verify UI contains new alert badge & Issues tab
         const uiHtml = await (await fetch(`${url}/ui.html`)).text();
         assert.match(uiHtml, /id="diagAlertBtn"/);
         assert.match(uiHtml, /id="panel-issues"/);
 
-        // Clear live timeline via POST /api/clear
-        const clearRes = await fetch(`${url}/api/clear`, { method: "POST" });
+        // Clear live timeline via POST /api/clear (requires token)
+        const unauthClear = await fetch(`${url}/api/clear`, { method: "POST" });
+        assert.equal(unauthClear.status, 401);
+        const clearRes = await fetch(`${url}/api/clear`, { method: "POST", headers: auth });
         assert.equal(clearRes.status, 200);
         assert.equal(telemetry.readState().events.length, 0);
 
         // Persistent diagnostics endpoint must STILL have our error & ops intact!
-        const diagRes = (await (await fetch(`${url}/api/diagnostics?hours=24`)).json()) as {
+        const diagRes = (await (
+          await fetch(`${url}/api/diagnostics?hours=24`, { headers: auth })
+        ).json()) as {
           ok: boolean;
           diagnostics: { total_ops: number; error_ops: number; recent_issues: unknown[] };
         };
         assert.equal(diagRes.ok, true);
         assert.ok(diagRes.diagnostics.total_ops >= 1);
 
-        const stateRes = (await (await fetch(`${url}/api/state`)).json()) as {
+        const stateRes = (await (await fetch(`${url}/api/state`, { headers: auth })).json()) as {
           diagnostics: { window_hours: number; error_ops: number };
         };
         assert.equal(stateRes.diagnostics.window_hours, 24);
       } finally {
         await sidecar.stop();
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles null/proto-pollution JSONL lines, wall-clock pruning, split control.json, legacy fallback, and fail-closed TelemetryStore reads", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-persist-fc-"));
+    const telemetryDir = path.join(tmpDir, "telemetry");
+    const auditDir = path.join(tmpDir, "logs");
+
+    try {
+      // 1. AuditLogger: non-object lines, prototype-key safety, and future input.ts not pruning logs
+      const logger = new AuditLogger({ dir: auditDir, enabled: true, retentionDays: 7 });
+      const now = new Date();
+      logger.record({
+        source: "mcp",
+        tool: "toString",
+        ok: false,
+        severity: "error",
+        error_code: "__proto__",
+        anomalies: ["hard_error"],
+        summary: "proto-safe check",
+      });
+      // Future input.ts must NOT cause today's real log file to be pruned
+      logger.record({
+        ts: "2099-01-01T00:00:00.000Z",
+        source: "mcp",
+        tool: "hands_click",
+        ok: true,
+        severity: "info",
+        summary: "future ts record",
+      });
+      const logFiles = fs.readdirSync(auditDir).filter((f) => f.endsWith(".jsonl"));
+      assert.ok(logFiles.length >= 1, "today's audit log must survive a future input.ts");
+      const firstLog = path.join(auditDir, logFiles[0]!);
+      fs.appendFileSync(firstLog, 'null\n"hello"\n[1,2,3]\n{"no_ts":true}\n');
+
+      const sum = logger.summarize({ hours: 24, now });
+      assert.equal(sum.corrupt_lines, 4);
+      assert.equal(({} as Record<string, unknown>).polluted, undefined);
+      assert.equal(Object.getPrototypeOf(sum.error_counts), Object.prototype);
+
+      // 2. TelemetryStore: separate control.json survives state.json update() & clearHistory()
+      const store = new TelemetryStore({ dir: telemetryDir, enabled: true, audit: logger });
+      store.setEmergencyStop(true, "user stop");
+      store.updateRuntimePolicy({ read_only: true, add_allowed_app: "Notes" });
+      assert.ok(fs.existsSync(path.join(telemetryDir, "control.json")));
+
+      const tiny = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64");
+      const frame = store.recordFrame(
+        {
+          app: "Notes",
+          window_title: "Doc",
+          width: 100,
+          height: 100,
+          mime_type: "image/jpeg",
+          annotated: false,
+          marks_count: 0,
+        },
+        tiny
+      );
+      assert.ok(frame);
+      assert.ok(fs.existsSync(path.join(telemetryDir, "latest-frame.bin")));
+      assert.ok(fs.existsSync(path.join(telemetryDir, "frames", `${frame.id}.bin`)));
+
+      store.update((s) => {
+        s.active_action = "observing";
+      });
+      assert.equal(store.isEmergencyStopRequested(), true);
+      assert.equal(store.isReadOnlyMode(), true);
+      assert.deepEqual(store.getTempAllowedApps(), ["Notes"]);
+
+      // clearHistory removes frames & latest-frame.bin, preserves control.json & audit logs
+      store.clearHistory();
+      assert.equal(fs.existsSync(path.join(telemetryDir, "latest-frame.bin")), false);
+      assert.equal(fs.existsSync(path.join(telemetryDir, "frames", `${frame.id}.bin`)), false);
+      assert.equal(store.isEmergencyStopRequested(), true);
+      assert.equal(store.isReadOnlyMode(), true);
+      assert.ok(fs.existsSync(firstLog));
+
+      // 3. Corrupt state.json aborts writes fail-closed and preserves existing frame files
+      const framesDir = path.join(telemetryDir, "frames");
+      fs.mkdirSync(framesDir, { recursive: true });
+      const keepFrame = path.join(framesDir, "fr-keep123.bin");
+      fs.writeFileSync(keepFrame, Buffer.from([1, 2, 3]));
+      const statePath = path.join(telemetryDir, "state.json");
+      fs.writeFileSync(statePath, "{corrupt-json");
+      store.update((s) => {
+        s.active_action = "should-not-overwrite";
+      });
+      assert.equal(fs.readFileSync(statePath, "utf8"), "{corrupt-json");
+      assert.equal(fs.existsSync(keepFrame), true, "frame file must not be pruned when state.json is corrupt");
+
+      // 4. Corrupt control.json fails closed to emergency_stopped=true & read_only=true
+      const freshDir = path.join(tmpDir, "fresh-corrupt-ctrl");
+      fs.mkdirSync(freshDir, { recursive: true });
+      fs.writeFileSync(path.join(freshDir, "control.json"), "{broken");
+      const freshStore = new TelemetryStore({ dir: freshDir, enabled: true, auditDir });
+      assert.equal(freshStore.isEmergencyStopRequested(), true);
+      assert.equal(freshStore.isReadOnlyMode(), true);
+
+      // 5. Legacy state.json without control.json keeps backward compatibility
+      const legacyDir = path.join(tmpDir, "legacy");
+      fs.mkdirSync(legacyDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(legacyDir, "state.json"),
+        JSON.stringify({
+          emergency_stopped: true,
+          emergency_reason: "legacy",
+          runtime_policy: { read_only: true, allowed_apps: ["Safari"] },
+          events: [],
+          frame_history: [],
+        })
+      );
+      const legacyStore = new TelemetryStore({ dir: legacyDir, enabled: true, auditDir });
+      assert.equal(legacyStore.isEmergencyStopRequested(), true);
+      assert.equal(legacyStore.isReadOnlyMode(), true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

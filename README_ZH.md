@@ -10,7 +10,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
   </p>
   <p>
-    <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./docs/ARCHITECTURE.md">架构设计</a>
+    <a href="./README.md">English</a> · <strong>简体中文</strong> · <a href="./CHANGELOG.md">更新日志</a> · <a href="./docs/ARCHITECTURE.md">架构设计</a> · <a href="./SECURITY.md">安全说明</a>
   </p>
 </div>
 
@@ -61,7 +61,7 @@ npx -y antigravity-hands doctor
 </p>
 
 - **真正后台无抢焦事件投递（macOS `v0.8.1` 智能三层路由）**：原生 Cocoa/SwiftUI 与 Safari/WPS 的无障碍控件优先走 Tier-1 `AXPress`/`AXSetValue`；Chrome / Chromium / Electron / 原生应用坐标操作默认走 Tier-2 **窗口定向 `CGEventPostToPid`** + 独立 `privateState` 事件源（点击、双击、右键、拖拽、平滑滚轮、200+ 字长中文 100% 零丢字、`clear_first` 零抢焦清空与快捷键全部直投目标进程），**前台不抢焦、物理鼠标 `0 px` 位移、不碰剪贴板、并发晃鼠标不误触发急停**；针对 Qt（WPS/微信）与 WebKit（Safari）非 AX 操作自动切 Tier-3 前台回退并受 `focus_mismatch` 守卫保护，彻底杜绝静默丢点击。
-- **Antigravity.app 原生实时预览驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开零依赖控制台——后台 GPU 静默抓帧（~70ms/帧，动作后 180ms 立即补刷，三级自适应 `0.8s / 2.2s / 5s` 节流，像素去重双缓冲无闪烁）、**`● Live: ON / PAUSED`** 开关、Windows 列表一键 **`Watch`** 后台盯着任意窗口、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）** 与 **一键可视化急停**。也可运行 `npx -y antigravity-hands sidecar --port 48120` 在浏览器独立打开。
+- **Antigravity.app 原生实时预览驾驶舱（`Hands Live Console`）**：在 Antigravity 桌面端右侧辅助面板（Aux Pane）一键打开零依赖控制台——后台 GPU 静默抓帧（~70ms/帧，动作后 180ms 立即补刷，三级自适应 `0.8s / 2.2s / 5s` 节流，锁屏/熔断自动指数退避，像素去重双缓冲无闪烁）、**`● Live: ON / PAUSED`** 开关、Windows 列表一键 **`Watch`** 后台盯着任意窗口、**12 帧历史回放滑块**、**只读观察模式开关**、**应用作用域锁（App Scope Lock）** 与 **一键可视化急停**。仅监听 `127.0.0.1` 并对全部 `/api/*` 强制 Token 鉴权 + `Host`/`Origin` 校验 + 安全策略拦截。也可运行 `npx -y antigravity-hands sidecar --port 48120` 独立启动（未配置 `ANTIGRAVITY_SIDECAR_UI_TOKEN` 时自动生成随机 Token 并打印带 Token 的 URL）。
 - **类 Codex `cua_repl` 持久化 JS 沙盒（`hands_script`）**：零依赖 `node:vm` 受限异步沙盒，支持 `if/for/while`、跨轮持久化 `state`、跨 realm 正则匹配与空间检索（`findBelow`/`findNear`/`isNearBottom`）、FIFO 串行队列与 `max_ops` 保护，把 10 轮来回压缩成 1 次脚本几秒跑完。
 - **三层混合感知 + 浏览器 DOM 唤醒（专治 Chrome / 微信 / WPS / 飞书 / Electron）**：
   1. 优先通过批量 Mach IPC + `AXEnhancedUserInterface` 读取无障碍树（`@e1..@eN`，后台可读、不截屏）；
@@ -69,7 +69,7 @@ npx -y antigravity-hands doctor
   3. 视觉场景支持 **`hands_screenshot(annotate: true)` Set-of-Marks 编号叠图**，看号点击零坐标换算。
 - **零串味无损输入 & 企业级安全护栏**：
   - 后台模式用 `Unicode postToPid` 直接送达中英文（零剪贴板干扰）；显式前台/浏览器 Emoji 自动回退 **`changeCount` 防护无损剪贴板**（保存→粘贴→原样恢复），独立 `privateState` 事件源彻底清零修饰键残留；
-  - 前台回退模式自带 `0.2ms` `focus_mismatch` 校验，杜绝把网址/回车误敲进 Antigravity 输入框；按需挂载监听实现 **`0.0%` 空闲 CPU**，默认拦截密码框、密码管理器与高危按钮。
+  - 前台回退模式自带 `0.2ms` `focus_mismatch` 校验，杜绝把网址/回车误敲进 Antigravity 输入框；按需挂载监听实现 **`0.0%` 空闲 CPU**，默认拦截密码框、密码管理器与高危按钮；运行期隐私安全 JSONL 审计日志（7 天保留、8 类异常检测）可通过 `npx -y antigravity-hands report` 或 `hands_status` 查看。
 
 ---
 
@@ -103,8 +103,8 @@ return await hands.screenshot({ app: "Google Chrome", annotate: true });
 | 平台 | 预编译驱动 | 底层驱动实现 |
 | :--- | :--- | :--- |
 | **macOS** (ARM64 / x64) | `macos-arm64` · `macos-x64` | `drivers/macos`（Swift）— `ScreenCaptureKit` 多屏异形 DPI 内存取帧、批量 AX IPC + 后台操作、中英文应用名互通、Vision 中英文 OCR、SoM 叠图、无损剪贴板、四步智能唤起、黑屏帧拦截、原生 `repeat`、多屏跟随光晕 HUD + 点击涟漪、`Esc`/鼠标让权、`SIGUSR1` 实时钩子 |
-| **Windows** (x64) | `windows.exe` | `drivers/windows`（C# .NET 8 单文件压缩瘦身）— UIA 树与后台 `Invoke`/`Value`、`PrintWindow` + SoM 叠图、WinRT OCR、`SendInput` 原生 `repeat` + 无损粘贴、`WDA_EXCLUDEFROMCAPTURE` 隐身光晕 HUD、`WH_KEYBOARD_LL` 全局 `Esc` |
-| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux`（Rust）— X11（`wmctrl`/`xdotool`/`xclip`/`import`）+ 原生 Wayland（`hyprctl`/`swaymsg`/`wtype`/`ydotool`/`wl-copy`/`grim`）+ 可选 AT-SPI2 无障碍桥接 + `tesseract` 中英文 OCR |
+| **Windows** (x64) | `windows.exe` | `drivers/windows`（C# .NET 8 自包含单文件压缩、`PerMonitorV2`、`IncludeNativeLibrariesForSelfExtract`）— UIA 树与后台 `Invoke`/`Value`、`PrintWindow` + SoM 叠图、WinRT OCR、`SendInput` 原生 `repeat` + 无损粘贴、`WDA_EXCLUDEFROMCAPTURE` 隐身光晕 HUD、按需挂载 `WH_KEYBOARD_LL` `Esc`（过滤注入按键） |
+| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux`（Rust）— X11（`wmctrl`/`xdotool`/`xclip`/`import`）+ 原生 Wayland（`hyprctl`/`swaymsg` 整数 ID 聚焦、`wtype`/`ydotool`、`wl-copy`、`grim` 裁剪）+ 可选 AT-SPI2 快照桥接（坐标点击）+ `tesseract` 中英文 OCR + `SIGUSR1` 急停钩子 |
 
 ---
 
@@ -116,12 +116,12 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # 编译 TypeScript 核心 + 签名 macOS Swift 原生驱动
-npm test                   # 运行 31 项单元测试、沙盒、Sidecar 与 MCP 协议测试
+npm test                   # 运行单元测试、沙盒、Sidecar、持久化与 MCP 协议测试
 node dist/cli.js install
 node dist/cli.js doctor
 ```
 
 ## 文档与开源协议
 
-- [系统架构设计](./docs/ARCHITECTURE.md) · [跨平台 Driver JSON-RPC 协议规范 (v1.0)](./docs/DRIVER_PROTOCOL.md) · [参与贡献指南](./CONTRIBUTING.md)
+- [系统架构设计](./docs/ARCHITECTURE.md) · [跨平台 Driver JSON-RPC 协议规范 (v1.0)](./docs/DRIVER_PROTOCOL.md) · [安全说明](./SECURITY.md) · [参与贡献指南](./CONTRIBUTING.md)
 - 基于 [MIT](./LICENSE) 协议开源

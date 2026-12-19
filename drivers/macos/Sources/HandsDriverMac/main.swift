@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 import Darwin
 import Foundation
 
@@ -35,27 +36,76 @@ let jsonEncoder: JSONEncoder = {
     return enc
 }()
 
-let pidFileURL: URL = {
-    let pid = ProcessInfo.processInfo.processIdentifier
-    return URL(fileURLWithPath: NSTemporaryDirectory())
-        .appendingPathComponent("antigravity-hands-driver-\(pid).pid")
+let runDirURL: URL = {
+    if let override = ProcessInfo.processInfo.environment["ANTIGRAVITY_HANDS_RUN_DIR"],
+       !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return URL(fileURLWithPath: override.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+    return FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".gemini/antigravity-hands/run", isDirectory: true)
 }()
 
+let pidFileURL: URL = {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    return runDirURL.appendingPathComponent("antigravity-hands-driver-\(pid).pid")
+}()
+
+func sweepStalePidFiles() {
+    let fm = FileManager.default
+    let ownPid = ProcessInfo.processInfo.processIdentifier
+    guard let items = try? fm.contentsOfDirectory(at: runDirURL, includingPropertiesForKeys: nil) else {
+        return
+    }
+    for url in items {
+        let name = url.lastPathComponent
+        guard name.hasPrefix("antigravity-hands-driver-"), name.hasSuffix(".pid") else { continue }
+        guard let raw = try? String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let pid = Int32(raw), pid > 1, pid != ownPid else {
+            if url != pidFileURL { try? fm.removeItem(at: url) }
+            continue
+        }
+        if kill(pid, 0) != 0 && errno == ESRCH {
+            try? fm.removeItem(at: url)
+        }
+    }
+}
+
 func registerPidFile() {
+    let fm = FileManager.default
+    try? fm.createDirectory(at: runDirURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    sweepStalePidFiles()
     let pidStr = "\(ProcessInfo.processInfo.processIdentifier)\n"
     try? pidStr.write(to: pidFileURL, atomically: true, encoding: .utf8)
+    try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pidFileURL.path)
 }
 
 func cleanupPidFile() {
     try? FileManager.default.removeItem(at: pidFileURL)
 }
 
-func writeJSONLine<T: Encodable>(_ value: T) {
+func writeRawStdout(_ data: Data) {
+    do {
+        try FileHandle.standardOutput.write(contentsOf: data)
+    } catch {
+        // Broken stdout pipe: clean up and exit without crashing with ObjC exception
+        cleanupPidFile()
+        InputEngine.releaseAllModifiers()
+        exit(0)
+    }
+}
+
+func writeJSONLine<T: Encodable>(_ value: T, fallbackId: String? = nil) {
     outputQueue.sync {
         if let data = try? jsonEncoder.encode(value),
            var str = String(data: data, encoding: .utf8) {
             str.append("\n")
-            FileHandle.standardOutput.write(Data(str.utf8))
+            writeRawStdout(Data(str.utf8))
+            return
+        }
+        if let id = fallbackId {
+            let escaped = id.replacingOccurrences(of: "\"", with: "\\\"")
+            let errLine = "{\"id\":\"\(escaped)\",\"ok\":false,\"error\":{\"code\":\"internal_error\",\"message\":\"Failed to encode driver JSON response\",\"retryable\":false}}\n"
+            writeRawStdout(Data(errLine.utf8))
         }
     }
 }
@@ -364,14 +414,22 @@ func handleRequest(_ req: DriverRequest) {
 // Bootstrap AppKit in accessory mode (no Dock icon) so HUD windows & on-demand Esc monitors work seamlessly.
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-registerPidFile()
+// Apply 1.5s AX messaging timeout process-wide (per-element timeouts do not propagate to child AXUIElements).
+AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.5)
 
-// Allow Antigravity Stop hook to signal instant HUD hide + modifier release via SIGUSR1 (<1ms).
+// Ignore SIGPIPE so abrupt client exits are handled cleanly via write error rather than SIGPIPE termination.
+signal(SIGPIPE, SIG_IGN)
+
+// Install signal handlers BEFORE writing the PID file to eliminate any startup race.
 signal(SIGUSR1, SIG_IGN)
 let sigusr1Source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
 sigusr1Source.setEventHandler {
+    // Latch emergency stop when an active task is running so in-flight input loops abort immediately.
+    SafetyGuard.shared.triggerEmergencyStop(reason: "SIGUSR1 stop")
     InputEngine.releaseAllModifiers()
-    HudOverlayController.shared.hide()
+    if !SafetyGuard.shared.isStopped() {
+        HudOverlayController.shared.hide()
+    }
 }
 sigusr1Source.resume()
 
@@ -395,6 +453,7 @@ sigintSource.setEventHandler {
     NSApp.terminate(nil)
 }
 sigintSource.resume()
+registerPidFile()
 
 let stdinQueue = DispatchQueue(label: "com.antigravity.hands.stdin")
 stdinQueue.async {

@@ -11,10 +11,11 @@ interface PendingCall {
   reject: (reason: unknown) => void;
   timer: NodeJS.Timeout;
   method: string;
+  proc: ChildProcessWithoutNullStreams;
 }
 
-const ISOLATED_BIN_SUBDIR = "antigravity-hands-bin";
 const activeIsolatedBinaries = new Set<string>();
+const activeChildProcesses = new Set<ChildProcessWithoutNullStreams>();
 let exitCleanupRegistered = false;
 let clientInstanceSeq = 0;
 
@@ -22,6 +23,16 @@ function registerIsolatedBinaryCleanup(): void {
   if (exitCleanupRegistered) return;
   exitCleanupRegistered = true;
   process.once("exit", () => {
+    for (const child of activeChildProcesses) {
+      try {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGTERM");
+        }
+      } catch {
+        // best-effort
+      }
+    }
+    activeChildProcesses.clear();
     for (const filePath of activeIsolatedBinaries) {
       try {
         fs.rmSync(filePath, { force: true });
@@ -70,11 +81,27 @@ function sweepStaleIsolatedBinaries(dir: string): void {
  * Creating a per-instance APFS copy-on-write clone (`COPYFILE_CLONE`) gives each driver
  * process its own executable path at ~0 disk cost while preserving the embedded ad-hoc signature.
  */
+function removeIsolatedBinaryPath(filePath: string | null): void {
+  if (!filePath) return;
+  activeIsolatedBinaries.delete(filePath);
+  try {
+    fs.rmSync(filePath, { force: true });
+  } catch {
+    // ignore
+  }
+}
+
+export function getIsolatedBinaryDir(): string {
+  return path.join(os.homedir(), ".gemini", "antigravity-hands", "run", "bin");
+}
+
 export function prepareIsolatedMacBinary(sourceBinaryPath: string, instanceTag = "cli"): string {
   const safeTag = instanceTag.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 20) || "cli";
-  const dir = path.join(os.tmpdir(), ISOLATED_BIN_SUBDIR);
-  fs.mkdirSync(dir, { recursive: true });
+  const dir = getIsolatedBinaryDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   sweepStaleIsolatedBinaries(dir);
+  // Also sweep legacy tmpdir clones from prior versions (<= 0.8.2)
+  sweepStaleIsolatedBinaries(path.join(os.tmpdir(), "antigravity-hands-bin"));
 
   const base = path.basename(sourceBinaryPath);
   const destPath = path.join(dir, `${base}-${safeTag}-p${process.pid}-${++clientInstanceSeq}`);
@@ -84,7 +111,7 @@ export function prepareIsolatedMacBinary(sourceBinaryPath: string, instanceTag =
   } catch {
     fs.copyFileSync(sourceBinaryPath, destPath);
   }
-  fs.chmodSync(destPath, 0o755);
+  fs.chmodSync(destPath, 0o700);
   registerIsolatedBinaryCleanup();
   activeIsolatedBinaries.add(destPath);
   return destPath;
@@ -100,7 +127,9 @@ export class StdioDriverClient implements IDriverClient {
   private instanceTag: string;
   private isolateMacBinary: boolean;
   private isolatedBinaryPath: string | null = null;
-  private closing = false;
+  private closingProcs = new WeakSet<ChildProcessWithoutNullStreams>();
+  private procIsolatedPaths = new WeakMap<ChildProcessWithoutNullStreams, string>();
+  private procReadlines = new WeakMap<ChildProcessWithoutNullStreams, readline.Interface>();
   private onUnexpectedExit?: (info: {
     code: number | null;
     signal: NodeJS.Signals | null;
@@ -144,20 +173,17 @@ export class StdioDriverClient implements IDriverClient {
     return [...this.stderrTail];
   }
 
-  private cleanupIsolatedBinary(): void {
-    if (!this.isolatedBinaryPath) return;
-    const target = this.isolatedBinaryPath;
-    this.isolatedBinaryPath = null;
-    activeIsolatedBinaries.delete(target);
-    try {
-      fs.rmSync(target, { force: true });
-    } catch {
-      // ignore
-    }
+  public hasRunningProcess(): boolean {
+    return Boolean(this.proc && !this.proc.killed && this.proc.exitCode === null && this.proc.signalCode === null);
+  }
+
+  private pushStderr(line: string): void {
+    this.stderrTail.push(line);
+    if (this.stderrTail.length > 50) this.stderrTail.shift();
   }
 
   private ensureProcess(): ChildProcessWithoutNullStreams {
-    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
+    if (this.hasRunningProcess() && this.proc) {
       return this.proc;
     }
 
@@ -173,11 +199,11 @@ export class StdioDriverClient implements IDriverClient {
     }
 
     let spawnPath = binaryPath;
+    let childIsolatedPath: string | null = null;
     if (this.isolateMacBinary && process.platform === "darwin") {
       try {
-        this.cleanupIsolatedBinary();
         spawnPath = prepareIsolatedMacBinary(binaryPath, this.instanceTag);
-        this.isolatedBinaryPath = spawnPath;
+        childIsolatedPath = spawnPath;
       } catch {
         spawnPath = binaryPath;
       }
@@ -187,45 +213,68 @@ export class StdioDriverClient implements IDriverClient {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env },
     });
+    registerIsolatedBinaryCleanup();
+    activeChildProcesses.add(child);
+    if (childIsolatedPath) {
+      this.procIsolatedPaths.set(child, childIsolatedPath);
+    }
 
-    this.closing = false;
     this.proc = child;
+    this.isolatedBinaryPath = childIsolatedPath;
+
+    // Prevent unhandled 'error' events (e.g. EPIPE when driver exits mid-write)
+    child.stdin.on("error", () => {});
+
     const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.procReadlines.set(child, rl);
     rl.on("line", (line) => this.handleLine(line));
 
     child.stderr.on("data", (chunk: Buffer) => {
       const text = chunk.toString("utf8").trim();
       if (!text) return;
       for (const l of text.split(/\r?\n/)) {
-        this.stderrTail.push(l);
-        if (this.stderrTail.length > 50) this.stderrTail.shift();
+        this.pushStderr(l);
       }
     });
 
     child.on("error", (err) => {
-      this.failAllPending(
+      activeChildProcesses.delete(child);
+      this.failPendingFor(
+        child,
         new HandsError({
           code: "driver_unavailable",
           message: `Failed to spawn driver (${spawnPath}): ${err.message}`,
           retryable: true,
         })
       );
-      this.proc = null;
-      this.cleanupIsolatedBinary();
+      rl.close();
+      if (this.proc === child) {
+        this.proc = null;
+        this.isolatedBinaryPath = null;
+      }
+      removeIsolatedBinaryPath(childIsolatedPath);
+      this.procIsolatedPaths.delete(child);
     });
 
     child.on("exit", (code, signal) => {
-      const wasClosing = this.closing;
+      activeChildProcesses.delete(child);
+      const wasClosing = this.closingProcs.has(child);
       const detail = this.stderrTail.slice(-5).join(" | ");
-      this.failAllPending(
+      this.failPendingFor(
+        child,
         new HandsError({
           code: "driver_unavailable",
           message: `Native driver exited unexpectedly (code=${code}, signal=${signal})${detail ? `: ${detail}` : ""}`,
           retryable: true,
         })
       );
-      this.proc = null;
-      this.cleanupIsolatedBinary();
+      rl.close();
+      if (this.proc === child) {
+        this.proc = null;
+        this.isolatedBinaryPath = null;
+      }
+      removeIsolatedBinaryPath(childIsolatedPath);
+      this.procIsolatedPaths.delete(child);
       if (!wasClosing && this.onUnexpectedExit) {
         try {
           this.onUnexpectedExit({
@@ -251,7 +300,7 @@ export class StdioDriverClient implements IDriverClient {
     try {
       msg = JSON.parse(trimmed) as DriverResponse;
     } catch {
-      this.stderrTail.push(`[non-json stdout] ${trimmed.slice(0, 200)}`);
+      this.pushStderr(`[non-json stdout] ${trimmed.slice(0, 200)}`);
       return;
     }
 
@@ -267,8 +316,9 @@ export class StdioDriverClient implements IDriverClient {
     }
   }
 
-  private failAllPending(err: HandsError): void {
+  private failPendingFor(target: ChildProcessWithoutNullStreams, err: HandsError): void {
     for (const [id, entry] of this.pending.entries()) {
+      if (entry.proc !== target) continue;
       clearTimeout(entry.timer);
       entry.reject(err);
       this.pending.delete(id);
@@ -284,6 +334,8 @@ export class StdioDriverClient implements IDriverClient {
     const id = `r_${++this.reqCounter}`;
     const req: DriverRequest = params ? { id, method, params } : { id, method };
     const effectiveTimeout = timeoutMs ?? this.defaultTimeoutMs;
+    // Serialize before registering timer/pending so circular/BigInt throws never leak a timer
+    const payload = JSON.stringify(req) + "\n";
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -302,33 +354,57 @@ export class StdioDriverClient implements IDriverClient {
         reject,
         timer,
         method,
+        proc,
       });
 
-      const payload = JSON.stringify(req) + "\n";
-      proc.stdin.write(payload, "utf8", (writeErr) => {
-        if (writeErr) {
-          clearTimeout(timer);
-          this.pending.delete(id);
-          reject(
-            new HandsError({
-              code: "driver_unavailable",
-              message: `Failed writing to driver stdin: ${writeErr.message}`,
-              retryable: true,
-            })
-          );
-        }
-      });
+      try {
+        proc.stdin.write(payload, "utf8", (writeErr) => {
+          if (writeErr) {
+            clearTimeout(timer);
+            this.pending.delete(id);
+            reject(
+              new HandsError({
+                code: "driver_unavailable",
+                message: `Failed writing to driver stdin: ${writeErr.message}`,
+                retryable: true,
+              })
+            );
+          }
+        });
+      } catch (syncErr) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(
+          new HandsError({
+            code: "driver_unavailable",
+            message: `Failed writing to driver stdin: ${syncErr instanceof Error ? syncErr.message : String(syncErr)}`,
+            retryable: true,
+          })
+        );
+      }
     });
   }
 
   public async close(): Promise<void> {
-    this.closing = true;
-    if (!this.proc) {
-      this.cleanupIsolatedBinary();
+    const child = this.proc;
+    const isoPath = child ? (this.procIsolatedPaths.get(child) ?? this.isolatedBinaryPath) : this.isolatedBinaryPath;
+    this.proc = null;
+    this.isolatedBinaryPath = null;
+    if (!child) {
+      removeIsolatedBinaryPath(isoPath);
       return;
     }
-    const child = this.proc;
-    this.proc = null;
+    this.closingProcs.add(child);
+    activeChildProcesses.delete(child);
+    this.procReadlines.get(child)?.close();
+    this.failPendingFor(
+      child,
+      new HandsError({
+        code: "driver_unavailable",
+        message: "Native driver client closed.",
+        retryable: true,
+      })
+    );
 
     try {
       child.stdin.end();
@@ -336,26 +412,32 @@ export class StdioDriverClient implements IDriverClient {
       // ignore
     }
 
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const onExit = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          child.off("exit", onExit);
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          resolve();
+        }, 1000);
+        child.once("exit", onExit);
         try {
-          child.kill("SIGKILL");
+          child.kill("SIGTERM");
         } catch {
-          // ignore
+          child.off("exit", onExit);
+          clearTimeout(timer);
+          resolve();
         }
-        resolve();
-      }, 1000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
       });
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-    this.cleanupIsolatedBinary();
+    }
+    removeIsolatedBinaryPath(isoPath);
+    this.procIsolatedPaths.delete(child);
   }
 }

@@ -85,4 +85,99 @@ describe("MCP JSON-RPC protocol & HandsMcpServer", () => {
     const shotResult = received[3]?.result as { content: Array<{ type: string }> };
     assert.equal(shotResult.content[1]?.type, "image");
   });
+
+  it("rejects null JSON-RPC payloads with -32600, supports Content-Type before Content-Length, redacts blocked window titles, and validates tool args", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const driver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "list_windows") {
+          return {
+            frontmost_app: "Notes",
+            windows: [
+              {
+                window_id: 1,
+                pid: 10,
+                app: "1Password",
+                title: "My Secret Vault - Bank",
+                bounds: { x: 0, y: 0, width: 500, height: 400 },
+                is_frontmost: false,
+                is_minimized: false,
+              },
+              {
+                window_id: 2,
+                pid: 11,
+                app: "Notes",
+                title: "Grocery List",
+                bounds: { x: 0, y: 0, width: 500, height: 400 },
+                is_frontmost: true,
+                is_minimized: false,
+              },
+            ],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const server = new HandsMcpServer(driver);
+    const transport = new McpStdioTransport(input, output, (req) => server.handleRequest(req));
+    transport.start();
+
+    const received: Array<Record<string, unknown>> = [];
+    let buf = "";
+    output.on("data", (chunk: Buffer) => {
+      buf += chunk.toString("utf8");
+      while (buf.includes("\n")) {
+        const idx = buf.indexOf("\n");
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (line.startsWith("{")) received.push(JSON.parse(line) as Record<string, unknown>);
+      }
+    });
+
+    // 1. Non-object JSON-RPC line (`null`) -> -32600
+    input.write("null\n");
+
+    // 2. Content-Length framing with Content-Type before Content-Length
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" });
+    input.write(
+      `Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`
+    );
+
+    await new Promise((r) => setTimeout(r, 120));
+    const errResp = received.find((r) => (r.error as { code?: number } | undefined)?.code === -32600);
+    assert.ok(errResp, "expected -32600 Invalid Request for null JSON line");
+    assert.ok(received.some((r) => r.id === 9), "expected ping response for Content-Length frame");
+
+    // 3. hands_list_windows redacts blocked app titles
+    const listRes = (await server.handleRequest({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: { name: "hands_list_windows", arguments: {} },
+    })) as { content: Array<{ text?: string }> };
+    const listText = listRes.content[0]?.text ?? "";
+    assert.equal(listText.includes("My Secret Vault"), false, "blocked app window title must be redacted");
+    assert.match(listText, /\[protected\]/);
+    assert.match(listText, /Grocery List/);
+
+    // 4. hands_type_text rejects missing/non-string text
+    const badType = (await server.handleRequest({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: { name: "hands_type_text", arguments: { text: 123 } },
+    })) as { isError?: boolean };
+    assert.equal(badType.isError, true);
+
+    // 5. hands_scroll rejects NaN
+    const badScroll = (await server.handleRequest({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: { name: "hands_scroll", arguments: { x: Number.NaN, y: 100, delta_y: -100 } },
+    })) as { isError?: boolean };
+    assert.equal(badScroll.isError, true);
+  });
 });

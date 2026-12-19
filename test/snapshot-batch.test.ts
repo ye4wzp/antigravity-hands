@@ -1002,5 +1002,194 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
       () => engine.clickTarget({ app: "Spirula Studio", ocr_text: "永久删除当前数据集" }),
       (err: unknown) => err instanceof HandsError && err.code === "policy_blocked"
     );
+
+    // Reverse: garbled query matching real destructive OCR text MUST also be blocked
+    const reverseDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "ocr") {
+          return {
+            app: "Spirula Studio",
+            window_id: 700,
+            lines: [mkLine("永久删除当前数据集", 260)],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const revEngine = new HandsEngine(reverseDriver, new SnapshotStore(), new SafetyPolicyEngine());
+    await assert.rejects(
+      () => revEngine.clickTarget({ app: "Spirula Studio", ocr_text: "永久珊除当前数据集" }),
+      (err: unknown) => err instanceof HandsError && err.code === "policy_blocked"
+    );
+
+    // Symmetric digit guard & standalone single-letter guard
+    assert.equal(pickBestOcrLine([mkLine("versio2", 100)], "version"), null);
+    assert.equal(pickBestOcrLine([mkLine("B team", 100)], "A team"), null);
+  });
+
+  it("handles same-PID focus without false mismatch, rejects loose substring app matches, enforces post-call shot.app block, supersedes empty AX, keeps waitFor out of store, and rejects unknown batch actions", async () => {
+    // 1. Same-PID focus when window_id is NOT explicitly requested succeeds when is_frontmost is true
+    let samePidFront = { pid: 500, app: "Notes", window_id: 10 };
+    const samePidDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "capture_focus_state") return samePidFront as T;
+        if (method === "focus_app") {
+          samePidFront = { pid: 500, app: "Notes", window_id: 11 };
+          return { ok: true, app: "Notes", pid: 500, window_id: 12, is_frontmost: true } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const samePidEngine = new HandsEngine(samePidDriver, new SnapshotStore(), new SafetyPolicyEngine());
+    const clickRes = await samePidEngine.clickTarget({
+      app: "Notes",
+      x: 50,
+      y: 50,
+      prefer_background: false,
+    });
+    assert.equal(clickRes.method, "synthetic_click");
+
+    // 2. Loose substring: "1Password" frontmost must NOT satisfy target "Word"
+    const looseDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "capture_focus_state") return { pid: 99, app: "1Password", window_id: 1 } as T;
+        if (method === "focus_app") return { ok: true, app: "1Password", pid: 99, is_frontmost: true } as T;
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const looseEngine = new HandsEngine(looseDriver, new SnapshotStore(), new SafetyPolicyEngine());
+    await assert.rejects(
+      () => looseEngine.clickTarget({ app: "Word", x: 10, y: 10, prefer_background: false }),
+      (err: unknown) =>
+        err instanceof HandsError && (err.code === "focus_mismatch" || err.code === "policy_blocked")
+    );
+
+    // 3. Post-call shot.app block rejects unexpected blocked-app screenshot
+    const postBlockDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "screenshot") {
+          return {
+            mime_type: "image/jpeg",
+            data_base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString("base64"),
+            width: 100,
+            height: 100,
+            logical_bounds: { x: 0, y: 0, width: 100, height: 100 },
+            scale_x: 1,
+            scale_y: 1,
+            app: "1Password",
+            window_id: 5,
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const postBlockEngine = new HandsEngine(postBlockDriver, new SnapshotStore(), new SafetyPolicyEngine());
+    await assert.rejects(
+      () => postBlockEngine.takeScreenshot({ app: "Notes" }),
+      (err: unknown) => err instanceof HandsError && err.code === "policy_blocked"
+    );
+
+    // 4. Empty AX snapshot supersedes prior @e1 while preserving complementary @m1
+    const store = new SnapshotStore();
+    store.save(
+      {
+        app: "Notes",
+        pid: 1,
+        window_id: 77,
+        window_title: "W",
+        nodes: [
+          {
+            ref: "@e1",
+            role: "AXButton",
+            label: "Old",
+            value: null,
+            enabled: true,
+            focused: false,
+            is_secure: false,
+            bounds: { x: 0, y: 0, width: 10, height: 10 },
+            actions: ["AXPress"],
+            path: [0],
+          },
+        ],
+        truncated: false,
+      },
+      "ax"
+    );
+    store.saveMarks({
+      app: "Notes",
+      pid: 1,
+      window_id: 77,
+      window_title: "W",
+      marks: [
+        {
+          index: 1,
+          ref: "@m1",
+          source: "ocr",
+          role: "OCRText",
+          label: "Keep",
+          bounds: { x: 0, y: 0, width: 10, height: 10 },
+          center: { x: 5, y: 5 },
+        },
+      ],
+    });
+    store.save({ app: "Notes", pid: 1, window_id: 77, window_title: "W", nodes: [], truncated: false }, "ax");
+    assert.throws(() => store.resolveRef("@e1"));
+    assert.equal(store.resolveRef("@m1").node.label, "Keep");
+
+    // 5. waitFor polling does not evict saved SnapshotStore entries
+    const keptSnap = store.save(
+      { app: "Notes", pid: 1, window_id: 88, window_title: "KeepMe", nodes: [], truncated: false },
+      "ax"
+    );
+    let polls = 0;
+    const waitDriver: IDriverClient = {
+      async call<T = unknown>(method: string): Promise<T> {
+        if (method === "ax_snapshot") {
+          polls += 1;
+          return {
+            app: "Notes",
+            pid: 1,
+            window_id: 88,
+            window_title: "KeepMe",
+            nodes:
+              polls >= 3
+                ? [
+                    {
+                      ref: "@e1",
+                      role: "AXButton",
+                      label: "Ready",
+                      value: null,
+                      enabled: true,
+                      focused: false,
+                      is_secure: false,
+                      bounds: { x: 0, y: 0, width: 20, height: 20 },
+                      actions: ["AXPress"],
+                      path: [0],
+                    },
+                  ]
+                : [],
+            truncated: false,
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const waitEngine = new HandsEngine(waitDriver, store, new SafetyPolicyEngine());
+    const found = await waitEngine.waitFor({ app: "Notes", label: "Ready", timeout_ms: 2000, poll_ms: 10 });
+    assert.equal(found.matched, true);
+    assert.ok(store.get(keptSnap.snapshot_id), "waitFor must not evict existing snapshots");
+
+    // 6. Unknown runBatch action fails instead of silently succeeding
+    const badBatch = await waitEngine.runBatch({
+      steps: [{ action: "nonexistent_action" as "wait", ms: 0 }],
+      show_hud: false,
+    });
+    assert.equal(badBatch.ok, false);
+    assert.match(badBatch.steps[0]?.error?.message ?? badBatch.aborted_reason ?? "", /Unknown/i);
   });
 });

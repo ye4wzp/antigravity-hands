@@ -54,7 +54,9 @@ struct AnyCodable: Codable {
     var boolValue: Bool? { value as? Bool }
     var intValue: Int? {
         if let i = value as? Int { return i }
-        if let d = value as? Double { return Int(d) }
+        if let d = value as? Double, d.isFinite, d >= Double(Int.min), d <= Double(Int.max) {
+            return Int(d)
+        }
         return nil
     }
     var doubleValue: Double? {
@@ -68,7 +70,9 @@ struct AnyCodable: Codable {
     var intArrayValue: [Int]? {
         (value as? [Any])?.compactMap { item -> Int? in
             if let i = item as? Int { return i }
-            if let d = item as? Double { return Int(d) }
+            if let d = item as? Double, d.isFinite, d >= Double(Int.min), d <= Double(Int.max) {
+                return Int(d)
+            }
             return nil
         }
     }
@@ -217,6 +221,7 @@ struct ScreenshotResultDTO: Encodable {
     let marks: [AnnotatedMarkDTO]?
     let capture_backend: String?
     let sck_timed_out: Bool?
+    let sck_circuit_open: Bool?
 }
 
 struct OcrLineDTO: Encodable {
@@ -232,6 +237,7 @@ struct OcrResultDTO: Encodable {
     let lines: [OcrLineDTO]
     let capture_backend: String?
     let sck_timed_out: Bool?
+    let sck_circuit_open: Bool?
 }
 
 struct FocusStateDTO: Encodable {

@@ -1,15 +1,148 @@
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DRIVER_VERSION: &str = "0.8.2";
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn handle_sigusr1(_sig: libc::c_int) {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_exit_signal(_sig: libc::c_int) {
+    EXIT_REQUESTED.store(true, Ordering::SeqCst);
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+
+        let mut sa_usr1: libc::sigaction = std::mem::zeroed();
+        sa_usr1.sa_sigaction = handle_sigusr1 as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa_usr1.sa_mask);
+        sa_usr1.sa_flags = 0;
+        libc::sigaction(libc::SIGUSR1, &sa_usr1, std::ptr::null_mut());
+
+        let mut sa_exit: libc::sigaction = std::mem::zeroed();
+        sa_exit.sa_sigaction = handle_exit_signal as *const () as libc::sighandler_t;
+        libc::sigemptyset(&mut sa_exit.sa_mask);
+        sa_exit.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &sa_exit, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa_exit, std::ptr::null_mut());
+    }
+}
+
+fn ensure_private_dir(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+fn get_run_dir() -> PathBuf {
+    if let Ok(custom) = env::var("ANTIGRAVITY_HANDS_RUN_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed)
+                .join(".gemini")
+                .join("antigravity-hands")
+                .join("run");
+        }
+    }
+    if let Ok(xdg) = env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("antigravity-hands-run");
+        }
+    }
+    env::temp_dir().join("antigravity-hands-run")
+}
+
+fn sweep_stale_pid_files(run_dir: &Path) {
+    let entries = match fs::read_dir(run_dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    let own_pid = std::process::id();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n,
+            None => continue,
+        };
+        let pid_str = match name
+            .strip_prefix("antigravity-hands-driver-")
+            .and_then(|s| s.strip_suffix(".pid"))
+        {
+            Some(s) => s,
+            None => continue,
+        };
+        let pid: u32 = match pid_str.parse() {
+            Ok(p) if p > 0 && p != own_pid => p,
+            _ => continue,
+        };
+        let is_dead = unsafe { libc::kill(pid as libc::pid_t, 0) != 0 }
+            && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if is_dead {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn register_pid_file() -> PathBuf {
+    let run_dir = get_run_dir();
+    ensure_private_dir(&run_dir);
+    sweep_stale_pid_files(&run_dir);
+    let pid = std::process::id();
+    let pid_file = run_dir.join(format!("antigravity-hands-driver-{}.pid", pid));
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&pid_file)
+    {
+        let _ = writeln!(f, "{}", pid);
+    }
+    pid_file
+}
+
+fn read_rss_mb() -> Option<f64> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some((kb / 1024.0 * 10.0).round() / 10.0);
+        }
+    }
+    None
+}
 
 #[derive(Deserialize)]
 struct DriverRequest {
@@ -50,17 +183,69 @@ fn is_wayland() -> bool {
     env::var("WAYLAND_DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false)
 }
 
+fn has_x11() -> bool {
+    env::var("DISPLAY").map(|v| !v.trim().is_empty()).unwrap_or(false)
+}
+
 fn has_tool(name: &str) -> bool {
-    Command::new("which")
-        .arg(name)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(&found) = map.get(name) {
+            return found;
+        }
+    }
+    let found = env::var_os("PATH")
+        .map(|paths| {
+            env::split_paths(&paths).any(|dir| {
+                let full = dir.join(name);
+                fs::metadata(&full)
+                    .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false);
+    if let Ok(mut map) = cache.lock() {
+        map.insert(name.to_string(), found);
+    }
+    found
+}
+
+fn is_hyprland() -> bool {
+    is_wayland()
+        && env::var("HYPRLAND_INSTANCE_SIGNATURE")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        && has_tool("hyprctl")
+}
+
+fn is_sway() -> bool {
+    is_wayland()
+        && env::var("SWAYSOCK").map(|v| !v.trim().is_empty()).unwrap_or(false)
+        && has_tool("swaymsg")
+}
+
+fn has_atspi() -> bool {
+    static PROBED: OnceLock<bool> = OnceLock::new();
+    *PROBED.get_or_init(|| {
+        if !has_tool("python3") {
+            return false;
+        }
+        Command::new("python3")
+            .args(["-c", "import gi; gi.require_version('Atspi','2.0')"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(program)
         .args(args)
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("Failed to invoke {}: {}", program, e))?;
     if out.status.success() {
@@ -75,18 +260,19 @@ fn pipe_to_cmd(program: &str, args: &[&str], input: &str) -> Result<(), String> 
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        // Do not pipe stderr: xclip/wl-copy fork a daemon child that keeps stderr open
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Failed to spawn {}: {}", program, e))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(input.as_bytes());
     }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        Err(format!("{} exited with status {}", program, status))
     }
 }
 
@@ -187,16 +373,14 @@ fn list_windows_sway(app_filter: Option<&str>) -> Result<Value, String> {
 }
 
 fn list_windows(app_filter: Option<&str>) -> Result<Value, String> {
-    if is_wayland() {
-        if has_tool("hyprctl") {
-            if let Ok(res) = list_windows_hyprland(app_filter) {
-                return Ok(res);
-            }
+    if is_hyprland() {
+        if let Ok(res) = list_windows_hyprland(app_filter) {
+            return Ok(res);
         }
-        if has_tool("swaymsg") {
-            if let Ok(res) = list_windows_sway(app_filter) {
-                return Ok(res);
-            }
+    }
+    if is_sway() {
+        if let Ok(res) = list_windows_sway(app_filter) {
+            return Ok(res);
         }
     }
 
@@ -244,6 +428,131 @@ fn list_windows(app_filter: Option<&str>) -> Result<Value, String> {
     Ok(json!({ "windows": windows }))
 }
 
+fn resolve_window(app: Option<&str>, pid: Option<i64>, window_id: Option<u64>) -> Result<Value, String> {
+    let list_val = list_windows(None)?;
+    let wins = list_val["windows"].as_array().cloned().unwrap_or_default();
+    let found = if let Some(wid) = window_id {
+        wins.into_iter().find(|w| w["window_id"].as_u64() == Some(wid))
+    } else if let Some(p) = pid {
+        wins.into_iter().find(|w| w["pid"].as_i64() == Some(p))
+    } else if let Some(a) = app.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let low = a.to_lowercase();
+        wins.iter()
+            .find(|w| w["app"].as_str().map(|s| s.to_lowercase() == low).unwrap_or(false))
+            .cloned()
+            .or_else(|| {
+                wins.into_iter().find(|w| {
+                    w["app"].as_str().map(|s| s.to_lowercase().contains(&low)).unwrap_or(false)
+                        || w["title"].as_str().map(|s| s.to_lowercase().contains(&low)).unwrap_or(false)
+                })
+            })
+    } else {
+        None
+    };
+    found.ok_or_else(|| "Requested Linux target window not found.".to_string())
+}
+
+fn capture_focus_state() -> Value {
+    if is_hyprland() {
+        if let Ok(raw) = run_cmd("hyprctl", &["activewindow", "-j"]) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                let wid = v["address"]
+                    .as_str()
+                    .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok());
+                let pid = v["pid"].as_i64().filter(|&p| p > 0);
+                let app = v["class"].as_str().map(|s| s.to_string()).filter(|s| !s.is_empty());
+                return json!({ "pid": pid, "app": app, "window_id": wid });
+            }
+        }
+    }
+    if is_sway() {
+        if let Ok(v) = list_windows_sway(None) {
+            if let Some(win) = v["windows"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|w| w["is_frontmost"].as_bool() == Some(true)))
+            {
+                return json!({
+                    "pid": win["pid"].as_i64(),
+                    "app": win["app"].as_str(),
+                    "window_id": win["window_id"].as_u64()
+                });
+            }
+        }
+    }
+    let mut wid: Option<u64> = None;
+    let mut pid: Option<i64> = None;
+    let mut app: Option<String> = None;
+    let mut cursor: Value = Value::Null;
+    if has_x11() && has_tool("xdotool") {
+        wid = run_cmd("xdotool", &["getactivewindow"])
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(w) = wid {
+            pid = run_cmd("xdotool", &["getwindowpid", &w.to_string()])
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            if let Some(p) = pid {
+                app = fs::read_to_string(format!("/proc/{}/comm", p))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+            }
+        }
+        if let Ok(loc) = run_cmd("xdotool", &["getmouselocation", "--shell"]) {
+            let mut cx: Option<f64> = None;
+            let mut cy: Option<f64> = None;
+            for line in loc.lines() {
+                if let Some(rest) = line.strip_prefix("X=") {
+                    cx = rest.trim().parse::<f64>().ok();
+                } else if let Some(rest) = line.strip_prefix("Y=") {
+                    cy = rest.trim().parse::<f64>().ok();
+                }
+            }
+            if let (Some(x), Some(y)) = (cx, cy) {
+                cursor = json!({ "x": x, "y": y });
+            }
+        }
+    }
+    let mut obj = json!({ "pid": pid, "app": app, "window_id": wid });
+    if !cursor.is_null() {
+        obj["cursor"] = cursor;
+    }
+    obj
+}
+
+fn focus_window_by_id(wid: u64) -> Result<(), String> {
+    if is_hyprland() {
+        run_cmd("hyprctl", &["dispatch", "focuswindow", &format!("address:0x{:x}", wid)]).map(|_| ())
+    } else if is_sway() {
+        run_cmd("swaymsg", &[&format!("[con_id={}] focus", wid)]).map(|_| ())
+    } else if has_tool("xdotool") {
+        run_cmd("xdotool", &["windowactivate", &wid.to_string()]).map(|_| ())
+    } else if has_tool("wmctrl") {
+        run_cmd("wmctrl", &["-ia", &format!("0x{:x}", wid)]).map(|_| ())
+    } else {
+        Err("No window focus tool found (install xdotool/wmctrl on X11, or run on Hyprland/Sway).".to_string())
+    }
+}
+
+fn release_all_keys() {
+    if has_x11() && has_tool("xdotool") {
+        let _ = run_cmd(
+            "xdotool",
+            &["keyup", "Shift_L", "Shift_R", "Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R"],
+        );
+    }
+    if is_wayland() && has_tool("ydotool") {
+        let _ = run_cmd("ydotool", &["key", "42:0", "54:0", "29:0", "97:0", "56:0", "100:0", "125:0", "126:0"]);
+    }
+}
+
+fn req_coord(params: &Value, key: &str) -> Result<i64, String> {
+    match params[key].as_f64() {
+        Some(v) if v.is_finite() => Ok(v.round() as i64),
+        _ => Err(format!("Missing or non-finite coordinate \"{}\"", key)),
+    }
+}
+
 fn send_paste_shortcut() -> Result<(), String> {
     if is_wayland() {
         if has_tool("wtype") {
@@ -261,34 +570,60 @@ fn type_text_lossless(text: &str, clear_first: bool) -> Result<(), String> {
     if clear_first {
         if is_wayland() && has_tool("wtype") {
             let _ = run_cmd("wtype", &["-M", "ctrl", "a", "-m", "ctrl", "-k", "BackSpace"]);
+        } else if is_wayland() && has_tool("ydotool") {
+            // KEY_LEFTCTRL=29, KEY_A=30, KEY_BACKSPACE=14
+            let _ = run_cmd("ydotool", &["key", "29:1", "30:1", "30:0", "29:0", "14:1", "14:0"]);
         } else {
-            let _ = run_cmd("xdotool", &["key", "ctrl+a", "BackSpace"]);
+            let _ = run_cmd("xdotool", &["key", "--clearmodifiers", "ctrl+a", "BackSpace"]);
         }
         thread::sleep(Duration::from_millis(40));
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            return Err("Automation halted by emergency stop signal.".to_string());
+        }
+    }
+
+    if text.is_empty() {
+        return Ok(());
     }
 
     if is_wayland() && has_tool("wl-copy") && has_tool("wl-paste") {
         let backup = run_cmd("wl-paste", &["-n"]).ok();
         pipe_to_cmd("wl-copy", &[], text)?;
         thread::sleep(Duration::from_millis(30));
-        send_paste_shortcut()?;
-        thread::sleep(Duration::from_millis(80));
+        let paste_res = if STOP_REQUESTED.load(Ordering::SeqCst) {
+            Err("Automation halted by emergency stop signal.".to_string())
+        } else {
+            send_paste_shortcut()
+        };
+        if paste_res.is_ok() {
+            thread::sleep(Duration::from_millis(80));
+        }
         if let Some(prev) = backup {
             let _ = pipe_to_cmd("wl-copy", &[], &prev);
+        } else {
+            let _ = run_cmd("wl-copy", &["--clear"]);
         }
-        return Ok(());
+        return paste_res;
     }
 
-    if has_tool("xclip") {
+    if has_x11() && has_tool("xclip") {
         let backup = run_cmd("xclip", &["-selection", "clipboard", "-o"]).ok();
         pipe_to_cmd("xclip", &["-selection", "clipboard", "-i"], text)?;
         thread::sleep(Duration::from_millis(30));
-        send_paste_shortcut()?;
-        thread::sleep(Duration::from_millis(80));
+        let paste_res = if STOP_REQUESTED.load(Ordering::SeqCst) {
+            Err("Automation halted by emergency stop signal.".to_string())
+        } else {
+            send_paste_shortcut()
+        };
+        if paste_res.is_ok() {
+            thread::sleep(Duration::from_millis(80));
+        }
         if let Some(prev) = backup {
             let _ = pipe_to_cmd("xclip", &["-selection", "clipboard", "-i"], &prev);
+        } else {
+            let _ = pipe_to_cmd("xclip", &["-selection", "clipboard", "-i"], "");
         }
-        return Ok(());
+        return paste_res;
     }
 
     if is_wayland() && has_tool("wtype") {
@@ -314,12 +649,42 @@ fn map_x11_key(key: &str) -> String {
         "pagedown" => "Page_Down".to_string(),
         "home" => "Home".to_string(),
         "end" => "End".to_string(),
-        "cmd" | "command" | "meta" | "super" => "Super_L".to_string(),
+        "f1" => "F1".to_string(),
+        "f2" => "F2".to_string(),
+        "f3" => "F3".to_string(),
+        "f4" => "F4".to_string(),
+        "f5" => "F5".to_string(),
+        "f6" => "F6".to_string(),
+        "f7" => "F7".to_string(),
+        "f8" => "F8".to_string(),
+        "f9" => "F9".to_string(),
+        "f10" => "F10".to_string(),
+        "f11" => "F11".to_string(),
+        "f12" => "F12".to_string(),
+        "-" | "minus" => "minus".to_string(),
+        "=" | "equal" | "equals" => "equal".to_string(),
+        "[" | "bracketleft" => "bracketleft".to_string(),
+        "]" | "bracketright" => "bracketright".to_string(),
+        "\\" | "backslash" => "backslash".to_string(),
+        ";" | "semicolon" => "semicolon".to_string(),
+        "'" | "quote" | "apostrophe" => "apostrophe".to_string(),
+        "," | "comma" => "comma".to_string(),
+        "." | "period" => "period".to_string(),
+        "/" | "slash" => "slash".to_string(),
+        "`" | "grave" | "backquote" => "grave".to_string(),
+        "cmd" | "command" | "meta" | "super" | "win" => "Super_L".to_string(),
         "ctrl" | "control" => "ctrl".to_string(),
         "alt" | "option" => "alt".to_string(),
         "shift" => "shift".to_string(),
         other => other.to_string(),
     }
+}
+
+fn is_modifier_name(key: &str) -> bool {
+    matches!(
+        key.to_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "option" | "shift" | "cmd" | "command" | "meta" | "super" | "win"
+    )
 }
 
 fn press_key_once(key: &str, modifiers: &[String]) -> Result<(), String> {
@@ -330,14 +695,14 @@ fn press_key_once(key: &str, modifiers: &[String]) -> Result<(), String> {
                 "ctrl" | "control" => "ctrl",
                 "alt" | "option" => "alt",
                 "shift" => "shift",
-                "cmd" | "command" | "meta" | "super" => "logo",
+                "cmd" | "command" | "meta" | "super" | "win" => "logo",
                 _ => continue,
             };
             args.push("-M".to_string());
             args.push(wm.to_string());
         }
         let mapped = map_x11_key(key);
-        if mapped.len() == 1 {
+        if mapped.chars().count() == 1 && !mapped.starts_with('-') {
             args.push(mapped);
         } else {
             args.push("-k".to_string());
@@ -348,7 +713,7 @@ fn press_key_once(key: &str, modifiers: &[String]) -> Result<(), String> {
                 "ctrl" | "control" => "ctrl",
                 "alt" | "option" => "alt",
                 "shift" => "shift",
-                "cmd" | "command" | "meta" | "super" => "logo",
+                "cmd" | "command" | "meta" | "super" | "win" => "logo",
                 _ => continue,
             };
             args.push("-m".to_string());
@@ -361,7 +726,7 @@ fn press_key_once(key: &str, modifiers: &[String]) -> Result<(), String> {
     let mut combo: Vec<String> = modifiers.iter().map(|m| map_x11_key(m)).collect();
     combo.push(map_x11_key(key));
     let joined = combo.join("+");
-    run_cmd("xdotool", &["key", "--clearmodifiers", &joined]).map(|_| ())
+    run_cmd("xdotool", &["key", "--clearmodifiers", "--", &joined]).map(|_| ())
 }
 
 fn read_png_dimensions(bytes: &[u8]) -> (u32, u32) {
@@ -374,37 +739,71 @@ fn read_png_dimensions(bytes: &[u8]) -> (u32, u32) {
     (0, 0)
 }
 
-fn capture_png(window_id: Option<u64>) -> Result<PathBuf, String> {
+struct CaptureOutcome {
+    path: PathBuf,
+    origin_x: f64,
+    origin_y: f64,
+    app: Option<String>,
+    window_id: Option<u64>,
+}
+
+fn capture_png(target: Option<&Value>) -> Result<CaptureOutcome, String> {
+    let tmp_dir = get_run_dir().join("tmp");
+    ensure_private_dir(&tmp_dir);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let path = env::temp_dir().join(format!("agy-hands-linux-{}.png", ts));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let path = tmp_dir.join(format!("agy-hands-linux-{}-{}-{}.png", std::process::id(), ts, seq));
     let p_str = path.to_string_lossy().to_string();
 
+    let window_id = target.and_then(|t| t["window_id"].as_u64());
+    let app = target.and_then(|t| t["app"].as_str().map(|s| s.to_string()));
+    let bounds = target.and_then(|t| {
+        let b = &t["bounds"];
+        let x = b["x"].as_f64()?;
+        let y = b["y"].as_f64()?;
+        let w = b["width"].as_f64()?;
+        let h = b["height"].as_f64()?;
+        if w >= 1.0 && h >= 1.0 {
+            Some((x, y, w, h))
+        } else {
+            None
+        }
+    });
+
     if is_wayland() && has_tool("grim") {
+        if let Some((x, y, w, h)) = bounds {
+            let geom = format!("{},{} {}x{}", x.round() as i64, y.round() as i64, w.round() as u64, h.round() as u64);
+            run_cmd("grim", &["-g", &geom, &p_str])?;
+            return Ok(CaptureOutcome { path, origin_x: x, origin_y: y, app, window_id });
+        }
         run_cmd("grim", &[&p_str])?;
-        return Ok(path);
+        return Ok(CaptureOutcome { path, origin_x: 0.0, origin_y: 0.0, app, window_id });
     }
-    if has_tool("import") {
+    if has_x11() && has_tool("import") {
         let wid_str = window_id
             .map(|w| format!("0x{:x}", w))
             .unwrap_or_else(|| "root".to_string());
         run_cmd("import", &["-window", &wid_str, &p_str])?;
-        return Ok(path);
+        let (ox, oy) = bounds.map(|(x, y, _, _)| (x, y)).unwrap_or((0.0, 0.0));
+        return Ok(CaptureOutcome { path, origin_x: ox, origin_y: oy, app, window_id });
     }
-    if has_tool("grim") {
-        run_cmd("grim", &[&p_str])?;
-        return Ok(path);
-    }
-    if has_tool("scrot") {
+    if has_x11() && has_tool("scrot") {
+        if let Some((x, y, w, h)) = bounds {
+            let area = format!("{},{},{},{}", x.round() as i64, y.round() as i64, w.round() as u64, h.round() as u64);
+            if run_cmd("scrot", &["-a", &area, &p_str]).is_ok() {
+                return Ok(CaptureOutcome { path, origin_x: x, origin_y: y, app, window_id });
+            }
+        }
         run_cmd("scrot", &[&p_str])?;
-        return Ok(path);
+        return Ok(CaptureOutcome { path, origin_x: 0.0, origin_y: 0.0, app: None, window_id: None });
     }
     Err("No screenshot tool found (install `grim` on Wayland, or imagemagick `import` / `scrot` on X11).".to_string())
 }
 
-fn run_tesseract_ocr(png_path: &PathBuf) -> Result<Vec<Value>, String> {
+fn run_tesseract_ocr(png_path: &Path, origin_x: f64, origin_y: f64) -> Result<Vec<Value>, String> {
     if !has_tool("tesseract") {
         return Err("tesseract is not installed (install tesseract-ocr and tesseract-ocr-chi-sim).".to_string());
     }
@@ -418,15 +817,15 @@ fn run_tesseract_ocr(png_path: &PathBuf) -> Result<Vec<Value>, String> {
             continue;
         }
         let cols: Vec<&str> = row.split('\t').collect();
-        if cols.len() < 12 {
+        if cols.len() < 12 || cols[0] != "5" {
             continue;
         }
         let text = cols[11].trim();
         if text.is_empty() {
             continue;
         }
-        let x: f64 = cols[6].parse().unwrap_or(0.0);
-        let y: f64 = cols[7].parse().unwrap_or(0.0);
+        let x: f64 = cols[6].parse().unwrap_or(0.0) + origin_x;
+        let y: f64 = cols[7].parse().unwrap_or(0.0) + origin_y;
         let w: f64 = cols[8].parse().unwrap_or(0.0);
         let h: f64 = cols[9].parse().unwrap_or(0.0);
         let conf: f64 = cols[10].parse::<f64>().unwrap_or(90.0) / 100.0;
@@ -476,11 +875,14 @@ if not target_app:
 
 nodes = []
 truncated = False
+visited = 0
+max_visited = 10000
 interactive = {"push button","toggle button","text","entry","password text","check box","radio button","menu item","link","page tab","combo box","slider","table cell","list item"}
 
 def walk(obj, depth, path):
-    global truncated
-    if len(nodes) >= max_nodes:
+    global truncated, visited
+    visited += 1
+    if len(nodes) >= max_nodes or visited > max_visited:
         truncated = True
         return
     if depth > max_depth or not obj:
@@ -516,7 +918,8 @@ def walk(obj, depth, path):
                 "focused": False,
                 "is_secure": is_secure,
                 "bounds": {"x": ext.x, "y": ext.y, "width": ext.width, "height": ext.height},
-                "actions": ["press"] if actions else [],
+                # Linux driver does not implement ax_action yet; leave actions empty so callers click coordinates
+                "actions": [],
                 "path": path
             })
         cnt = obj.get_child_count()
@@ -557,18 +960,41 @@ print(json.dumps({
 }
 
 fn main() {
-    let pid_file = env::temp_dir().join(format!("antigravity-hands-driver-{}.pid", std::process::id()));
-    let _ = fs::write(&pid_file, format!("{}\n", std::process::id()));
+    // Install signal handlers BEFORE registering PID file so SIGUSR1/SIGTERM are never missed
+    install_signal_handlers();
+    let pid_file = register_pid_file();
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
     let mut emergency_stopped = false;
+    let mut line = String::new();
 
-    for line_res in stdin.lock().lines() {
-        let line = match line_res {
-            Ok(l) => l,
+    loop {
+        if EXIT_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                    emergency_stopped = true;
+                    release_all_keys();
+                }
+                if EXIT_REQUESTED.load(Ordering::SeqCst) {
+                    break;
+                }
+                continue;
+            }
             Err(_) => break,
-        };
+        }
+
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            emergency_stopped = true;
+        }
+
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -581,23 +1007,32 @@ fn main() {
             }
         };
 
+        let is_mutating = matches!(
+            req.method.as_str(),
+            "click" | "move_mouse" | "drag" | "scroll" | "type_text" | "press_key" | "hotkey"
+        );
+        if is_mutating && emergency_stopped {
+            send_err(&mut stdout, &req.id, "emergency_stop", "Automation halted by emergency stop signal.", false);
+            continue;
+        }
+
         match req.method.as_str() {
             "health" => {
                 let display = if is_wayland() {
                     "wayland"
-                } else if env::var("DISPLAY").is_ok() {
+                } else if has_x11() {
                     "x11"
                 } else {
                     "headless"
                 };
-                let mut caps = vec!["ndjson_v1", "native_repeat"];
-                if has_tool("xdotool") { caps.push("x11_input"); }
-                if has_tool("wtype") || has_tool("ydotool") { caps.push("wayland_input"); }
-                if has_tool("wmctrl") || has_tool("hyprctl") || has_tool("swaymsg") { caps.push("window_list"); }
-                if has_tool("xclip") || has_tool("wl-copy") { caps.push("lossless_clipboard"); }
-                if has_tool("import") || has_tool("scrot") || has_tool("grim") { caps.push("window_screenshot"); }
+                let mut caps = vec!["ndjson_v1", "native_repeat", "sigusr1_stop"];
+                if has_x11() && has_tool("xdotool") { caps.push("x11_input"); }
+                if is_wayland() && (has_tool("wtype") || has_tool("ydotool")) { caps.push("wayland_input"); }
+                if (has_x11() && has_tool("wmctrl")) || is_hyprland() || is_sway() { caps.push("window_list"); }
+                if (has_x11() && has_tool("xclip")) || (is_wayland() && has_tool("wl-copy")) { caps.push("lossless_clipboard"); }
+                if (has_x11() && (has_tool("import") || has_tool("scrot"))) || (is_wayland() && has_tool("grim")) { caps.push("window_screenshot"); }
                 if has_tool("tesseract") { caps.push("tesseract_ocr"); }
-                if has_tool("python3") { caps.push("atspi2_bridge"); }
+                if has_atspi() { caps.push("atspi2_bridge"); }
 
                 send_ok(&mut stdout, &req.id, json!({
                     "driver": "linux-rust",
@@ -610,90 +1045,146 @@ fn main() {
                         "screen_recording": display != "headless"
                     },
                     "capabilities": caps,
-                    "emergency_stopped": emergency_stopped
+                    "emergency_stopped": emergency_stopped,
+                    "rss_mb": read_rss_mb()
                 }));
             }
             "reset_stop" => {
+                STOP_REQUESTED.store(false, Ordering::SeqCst);
                 emergency_stopped = false;
                 send_ok(&mut stdout, &req.id, json!({ "ok": true }));
             }
             "list_windows" => {
                 match list_windows(req.params["app"].as_str()) {
-                    Ok(res) => send_ok(&mut stdout, &req.id, res),
+                    Ok(mut res) => {
+                        let fg = capture_focus_state();
+                        res["frontmost_app"] = fg["app"].clone();
+                        send_ok(&mut stdout, &req.id, res);
+                    }
                     Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
                 }
             }
             "focus_app" => {
-                let res = if is_wayland() && has_tool("hyprctl") {
-                    if let Some(wid) = req.params["window_id"].as_u64() {
-                        run_cmd("hyprctl", &["dispatch", "focuswindow", &format!("address:0x{:x}", wid)])
-                    } else if let Some(app) = req.params["app"].as_str() {
-                        run_cmd("hyprctl", &["dispatch", "focuswindow", &format!("class:{}", app)])
-                    } else {
-                        Err("focus_app requires app or window_id".to_string())
+                let app = req.params["app"].as_str();
+                let pid = req.params["pid"].as_i64();
+                let wid = req.params["window_id"].as_u64();
+                if app.is_none() && pid.is_none() && wid.is_none() {
+                    send_err(&mut stdout, &req.id, "window_not_found", "focus_app requires app, pid, or window_id", false);
+                    continue;
+                }
+                match resolve_window(app, pid, wid) {
+                    Ok(target) => {
+                        let target_wid = match target["window_id"].as_u64() {
+                            Some(w) => w,
+                            None => {
+                                send_err(&mut stdout, &req.id, "window_not_found", "Matched window has no window_id", true);
+                                continue;
+                            }
+                        };
+                        match focus_window_by_id(target_wid) {
+                            Ok(()) => {
+                                let after = capture_focus_state();
+                                let is_frontmost = after["window_id"].as_u64() == Some(target_wid);
+                                send_ok(&mut stdout, &req.id, json!({
+                                    "ok": true,
+                                    "app": target["app"],
+                                    "pid": target["pid"],
+                                    "window_id": target_wid,
+                                    "title": target["title"],
+                                    "bounds": target["bounds"],
+                                    "is_frontmost": is_frontmost
+                                }));
+                            }
+                            Err(e) => send_err(&mut stdout, &req.id, "window_not_found", &e, true),
+                        }
                     }
-                } else if is_wayland() && has_tool("swaymsg") {
-                    if let Some(wid) = req.params["window_id"].as_u64() {
-                        run_cmd("swaymsg", &[&format!("[con_id={}] focus", wid)])
-                    } else if let Some(app) = req.params["app"].as_str() {
-                        run_cmd("swaymsg", &[&format!("[app_id=\"{}\"] focus", app)])
-                    } else {
-                        Err("focus_app requires app or window_id".to_string())
-                    }
-                } else if let Some(wid) = req.params["window_id"].as_u64() {
-                    run_cmd("xdotool", &["windowactivate", &wid.to_string()])
-                } else if let Some(app) = req.params["app"].as_str() {
-                    run_cmd("wmctrl", &["-a", app])
-                } else {
-                    Err("focus_app requires app or window_id".to_string())
-                };
-                match res {
-                    Ok(_) => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
                     Err(e) => send_err(&mut stdout, &req.id, "window_not_found", &e, true),
                 }
             }
             "capture_focus_state" => {
-                let wid = run_cmd("xdotool", &["getactivewindow"]).ok().and_then(|s| s.trim().parse::<u64>().ok());
-                send_ok(&mut stdout, &req.id, json!({ "pid": wid }));
+                send_ok(&mut stdout, &req.id, capture_focus_state());
             }
             "restore_focus_state" => {
-                if let Some(wid) = req.params["pid"].as_u64() {
-                    let _ = run_cmd("xdotool", &["windowactivate", &wid.to_string()]);
+                let wid = req.params["window_id"].as_u64();
+                let pid = req.params["pid"].as_i64();
+                let app = req.params["app"].as_str();
+                if let Some(w) = wid {
+                    let _ = focus_window_by_id(w);
+                } else if pid.is_some() || app.is_some() {
+                    if let Ok(target) = resolve_window(app, pid, None) {
+                        if let Some(w) = target["window_id"].as_u64() {
+                            let _ = focus_window_by_id(w);
+                        }
+                    }
+                }
+                if let Some(cur) = req.params["cursor"].as_object() {
+                    if let (Some(cx), Some(cy)) = (cur.get("x").and_then(|v| v.as_f64()), cur.get("y").and_then(|v| v.as_f64())) {
+                        if cx.is_finite() && cy.is_finite() {
+                            let xs = (cx.round() as i64).to_string();
+                            let ys = (cy.round() as i64).to_string();
+                            if is_wayland() && has_tool("ydotool") {
+                                let _ = run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys]);
+                            } else if has_x11() && has_tool("xdotool") {
+                                let _ = run_cmd("xdotool", &["mousemove", "--", &xs, &ys]);
+                            }
+                        }
+                    }
                 }
                 send_ok(&mut stdout, &req.id, json!({ "ok": true }));
             }
             "click" => {
-                let x = req.params["x"].as_f64().unwrap_or(0.0).round() as i64;
-                let y = req.params["y"].as_f64().unwrap_or(0.0).round() as i64;
+                let (x, y) = match (req_coord(&req.params, "x"), req_coord(&req.params, "y")) {
+                    (Ok(x), Ok(y)) => (x, y),
+                    (Err(e), _) | (_, Err(e)) => {
+                        send_err(&mut stdout, &req.id, "internal_error", &e, false);
+                        continue;
+                    }
+                };
                 let is_right = req.params["button"].as_str() == Some("right");
-                let count = req.params["click_count"].as_u64().unwrap_or(1).clamp(1, 3);
+                let count = req.params["click_count"].as_u64().unwrap_or(1).clamp(1, 10);
                 let xs = x.to_string();
                 let ys = y.to_string();
                 let res = if is_wayland() && has_tool("ydotool") {
-                    let _ = run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys]);
+                    let mut last = run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys]);
                     let code = if is_right { "0xC1" } else { "0xC0" };
-                    let mut last = Ok(String::new());
-                    for _ in 0..count {
-                        last = run_cmd("ydotool", &["click", code]);
+                    if last.is_ok() {
+                        for _ in 0..count {
+                            if STOP_REQUESTED.load(Ordering::SeqCst) {
+                                last = Err("Automation halted by emergency stop signal.".to_string());
+                                break;
+                            }
+                            last = run_cmd("ydotool", &["click", code]);
+                            if last.is_err() { break; }
+                        }
                     }
                     last
                 } else {
                     let btn = if is_right { "3" } else { "1" };
                     let c_str = count.to_string();
-                    run_cmd("xdotool", &["mousemove", &xs, &ys, "click", "--repeat", &c_str, btn])
+                    run_cmd("xdotool", &["mousemove", "--", &xs, &ys, "click", "--repeat", &c_str, btn])
                 };
                 match res {
                     Ok(_) => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
-                    Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
+                    Err(e) => {
+                        let code = if STOP_REQUESTED.load(Ordering::SeqCst) { "emergency_stop" } else { "unsupported" };
+                        send_err(&mut stdout, &req.id, code, &e, false);
+                    }
                 }
             }
             "move_mouse" => {
-                let xs = (req.params["x"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                let ys = (req.params["y"].as_f64().unwrap_or(0.0).round() as i64).to_string();
+                let (x, y) = match (req_coord(&req.params, "x"), req_coord(&req.params, "y")) {
+                    (Ok(x), Ok(y)) => (x, y),
+                    (Err(e), _) | (_, Err(e)) => {
+                        send_err(&mut stdout, &req.id, "internal_error", &e, false);
+                        continue;
+                    }
+                };
+                let xs = x.to_string();
+                let ys = y.to_string();
                 let res = if is_wayland() && has_tool("ydotool") {
                     run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys])
                 } else {
-                    run_cmd("xdotool", &["mousemove", &xs, &ys])
+                    run_cmd("xdotool", &["mousemove", "--", &xs, &ys])
                 };
                 match res {
                     Ok(_) => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
@@ -701,46 +1192,130 @@ fn main() {
                 }
             }
             "drag" => {
-                let x1 = (req.params["x1"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                let y1 = (req.params["y1"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                let x2 = (req.params["x2"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                let y2 = (req.params["y2"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                match run_cmd("xdotool", &["mousemove", &x1, &y1, "mousedown", "1", "mousemove", &x2, &y2, "mouseup", "1"]) {
+                let coords = (
+                    req_coord(&req.params, "x1"),
+                    req_coord(&req.params, "y1"),
+                    req_coord(&req.params, "x2"),
+                    req_coord(&req.params, "y2"),
+                );
+                let (x1v, y1v, x2v, y2v) = match coords {
+                    (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+                    (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                        send_err(&mut stdout, &req.id, "internal_error", &e, false);
+                        continue;
+                    }
+                };
+                let x1 = x1v.to_string();
+                let y1 = y1v.to_string();
+                let x2 = x2v.to_string();
+                let y2 = y2v.to_string();
+                let res = if is_wayland() && has_tool("ydotool") {
+                    let r = run_cmd("ydotool", &["mousemove", "--absolute", "-x", &x1, "-y", &y1])
+                        .and_then(|_| run_cmd("ydotool", &["click", "0x40"]))
+                        .and_then(|_| run_cmd("ydotool", &["mousemove", "--absolute", "-x", &x2, "-y", &y2]));
+                    let _ = run_cmd("ydotool", &["click", "0x80"]);
+                    r
+                } else {
+                    run_cmd("xdotool", &["mousemove", "--", &x1, &y1, "mousedown", "1", "mousemove", "--", &x2, &y2, "mouseup", "1"])
+                };
+                match res {
                     Ok(_) => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
                     Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
                 }
             }
             "scroll" => {
-                let xs = (req.params["x"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                let ys = (req.params["y"].as_f64().unwrap_or(0.0).round() as i64).to_string();
-                let dy = req.params["delta_y"].as_i64().unwrap_or(-120);
-                let repeat = req.params["repeat"].as_u64().unwrap_or(1).clamp(1, 60);
+                let (x, y) = match (req_coord(&req.params, "x"), req_coord(&req.params, "y")) {
+                    (Ok(x), Ok(y)) => (x, y),
+                    (Err(e), _) | (_, Err(e)) => {
+                        send_err(&mut stdout, &req.id, "internal_error", &e, false);
+                        continue;
+                    }
+                };
+                let xs = x.to_string();
+                let ys = y.to_string();
+                let dx = req.params["delta_x"].as_i64().unwrap_or(0);
+                let dy = req.params["delta_y"].as_i64().unwrap_or(if dx == 0 { -120 } else { 0 });
+                if dx == 0 && dy == 0 {
+                    send_ok(&mut stdout, &req.id, json!({ "ok": true }));
+                    continue;
+                }
+                let repeat = req.params["repeat"].as_u64().unwrap_or(1).clamp(1, 100);
                 let delay = req.params["delay_ms"].as_u64().unwrap_or(35).clamp(15, 1000);
-                let btn = if dy < 0 { "5" } else { "4" };
-                let reps = ((dy.abs() / 40).max(1)).to_string();
                 let mut err_out: Option<String> = None;
                 for i in 0..repeat {
-                    if let Err(e) = run_cmd("xdotool", &["mousemove", &xs, &ys, "click", "--repeat", &reps, btn]) {
-                        err_out = Some(e);
+                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                        err_out = Some("Automation halted by emergency stop signal.".to_string());
                         break;
+                    }
+                    if is_wayland() && has_tool("ydotool") {
+                        let _ = run_cmd("ydotool", &["mousemove", "--absolute", "-x", &xs, "-y", &ys]);
+                        let wy = if dy == 0 { 0i64 } else {
+                            let steps = ((dy.unsigned_abs() + 39) / 40).clamp(1, 50) as i64;
+                            if dy < 0 { -steps } else { steps }
+                        };
+                        let wx = if dx == 0 { 0i64 } else {
+                            let steps = ((dx.unsigned_abs() + 39) / 40).clamp(1, 50) as i64;
+                            if dx < 0 { -steps } else { steps }
+                        };
+                        let wxs = wx.to_string();
+                        let wys = wy.to_string();
+                        if let Err(e) = run_cmd("ydotool", &["mousemove", "-w", "--", &wxs, &wys]) {
+                            err_out = Some(e);
+                            break;
+                        }
+                    } else {
+                        if dy != 0 {
+                            let btn = if dy < 0 { "5" } else { "4" };
+                            let reps = ((dy.unsigned_abs() + 39) / 40).clamp(1, 50).to_string();
+                            if let Err(e) = run_cmd("xdotool", &["mousemove", "--", &xs, &ys, "click", "--repeat", &reps, btn]) {
+                                err_out = Some(e);
+                                break;
+                            }
+                        }
+                        if dx != 0 {
+                            let btn = if dx < 0 { "6" } else { "7" };
+                            let reps = ((dx.unsigned_abs() + 39) / 40).clamp(1, 50).to_string();
+                            if let Err(e) = run_cmd("xdotool", &["mousemove", "--", &xs, &ys, "click", "--repeat", &reps, btn]) {
+                                err_out = Some(e);
+                                break;
+                            }
+                        }
                     }
                     if i + 1 < repeat { thread::sleep(Duration::from_millis(delay)); }
                 }
                 match err_out {
                     None => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
-                    Some(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
+                    Some(e) => {
+                        let code = if STOP_REQUESTED.load(Ordering::SeqCst) { "emergency_stop" } else { "unsupported" };
+                        send_err(&mut stdout, &req.id, code, &e, false);
+                    }
                 }
             }
             "type_text" => {
-                let text = req.params["text"].as_str().unwrap_or("");
+                let text = match req.params["text"].as_str() {
+                    Some(t) => t,
+                    None => {
+                        send_err(&mut stdout, &req.id, "internal_error", "type_text requires text string", false);
+                        continue;
+                    }
+                };
                 let clear = req.params["clear_first"].as_bool().unwrap_or(false);
                 match type_text_lossless(text, clear) {
                     Ok(_) => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
-                    Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
+                    Err(e) => {
+                        let code = if STOP_REQUESTED.load(Ordering::SeqCst) { "emergency_stop" } else { "unsupported" };
+                        send_err(&mut stdout, &req.id, code, &e, false);
+                    }
                 }
             }
             "press_key" => {
-                let key = req.params["key"].as_str().unwrap_or("Return");
+                let key = match req.params["key"].as_str().filter(|k| !k.trim().is_empty()) {
+                    Some(k) => k,
+                    None => {
+                        send_err(&mut stdout, &req.id, "internal_error", "press_key requires non-empty key", false);
+                        continue;
+                    }
+                };
                 let modifiers: Vec<String> = req.params["modifiers"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
@@ -749,6 +1324,10 @@ fn main() {
                 let delay = req.params["delay_ms"].as_u64().unwrap_or(35).clamp(15, 1000);
                 let mut err_out: Option<String> = None;
                 for i in 0..repeat {
+                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                        err_out = Some("Automation halted by emergency stop signal.".to_string());
+                        break;
+                    }
                     if let Err(e) = press_key_once(key, &modifiers) {
                         err_out = Some(e);
                         break;
@@ -757,7 +1336,10 @@ fn main() {
                 }
                 match err_out {
                     None => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
-                    Some(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
+                    Some(e) => {
+                        let code = if STOP_REQUESTED.load(Ordering::SeqCst) { "emergency_stop" } else { "unsupported" };
+                        send_err(&mut stdout, &req.id, code, &e, false);
+                    }
                 }
             }
             "hotkey" => {
@@ -765,51 +1347,96 @@ fn main() {
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
                     .unwrap_or_default();
+                let mut mods: Vec<String> = Vec::new();
+                let mut main_key: Option<String> = None;
+                for k in keys {
+                    if is_modifier_name(&k) {
+                        mods.push(k);
+                    } else if !k.trim().is_empty() {
+                        main_key = Some(k);
+                    }
+                }
+                let main_key = match main_key {
+                    Some(k) => k,
+                    None => {
+                        send_err(&mut stdout, &req.id, "internal_error", "hotkey requires a non-modifier key", false);
+                        continue;
+                    }
+                };
                 let repeat = req.params["repeat"].as_u64().unwrap_or(1).clamp(1, 100);
                 let delay = req.params["delay_ms"].as_u64().unwrap_or(40).clamp(15, 1000);
                 let mut err_out: Option<String> = None;
-                if let Some((last_key, mods)) = keys.split_last() {
-                    for i in 0..repeat {
-                        if let Err(e) = press_key_once(last_key, mods) {
-                            err_out = Some(e);
-                            break;
-                        }
-                        if i + 1 < repeat { thread::sleep(Duration::from_millis(delay)); }
+                for i in 0..repeat {
+                    if STOP_REQUESTED.load(Ordering::SeqCst) {
+                        err_out = Some("Automation halted by emergency stop signal.".to_string());
+                        break;
                     }
+                    if let Err(e) = press_key_once(&main_key, &mods) {
+                        err_out = Some(e);
+                        break;
+                    }
+                    if i + 1 < repeat { thread::sleep(Duration::from_millis(delay)); }
                 }
                 match err_out {
                     None => send_ok(&mut stdout, &req.id, json!({ "ok": true })),
-                    Some(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
-                }
-            }
-            "screenshot" => {
-                match capture_png(req.params["window_id"].as_u64()) {
-                    Ok(path) => {
-                        let bytes = fs::read(&path).unwrap_or_default();
-                        let _ = fs::remove_file(&path);
-                        let (w, h) = read_png_dimensions(&bytes);
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-                        send_ok(&mut stdout, &req.id, json!({
-                            "mime_type": "image/png",
-                            "data_base64": b64,
-                            "width": w,
-                            "height": h,
-                            "logical_bounds": { "x": 0, "y": 0, "width": w, "height": h },
-                            "scale_x": 1.0,
-                            "scale_y": 1.0
-                        }));
+                    Some(e) => {
+                        let code = if STOP_REQUESTED.load(Ordering::SeqCst) { "emergency_stop" } else { "unsupported" };
+                        send_err(&mut stdout, &req.id, code, &e, false);
                     }
-                    Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
                 }
             }
-            "ocr" => {
-                match capture_png(req.params["window_id"].as_u64()) {
-                    Ok(path) => {
-                        let res = run_tesseract_ocr(&path);
-                        let _ = fs::remove_file(&path);
-                        match res {
-                            Ok(lines) => send_ok(&mut stdout, &req.id, json!({ "lines": lines })),
-                            Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
+            "screenshot" | "ocr" => {
+                let app = req.params["app"].as_str().filter(|s| !s.trim().is_empty());
+                let wid = req.params["window_id"].as_u64();
+                let target = if app.is_some() || wid.is_some() {
+                    match resolve_window(app, None, wid) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            send_err(&mut stdout, &req.id, "window_not_found", &e, true);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                match capture_png(target.as_ref()) {
+                    Ok(cap) => {
+                        if req.method == "screenshot" {
+                            let read_res = fs::read(&cap.path);
+                            let _ = fs::remove_file(&cap.path);
+                            match read_res {
+                                Ok(bytes) => {
+                                    let (w, h) = read_png_dimensions(&bytes);
+                                    if w == 0 || h == 0 {
+                                        send_err(&mut stdout, &req.id, "capture_error", "Captured screenshot PNG is empty or invalid.", true);
+                                        continue;
+                                    }
+                                    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                                    send_ok(&mut stdout, &req.id, json!({
+                                        "mime_type": "image/png",
+                                        "data_base64": b64,
+                                        "width": w,
+                                        "height": h,
+                                        "logical_bounds": { "x": cap.origin_x, "y": cap.origin_y, "width": w, "height": h },
+                                        "scale_x": 1.0,
+                                        "scale_y": 1.0,
+                                        "app": cap.app,
+                                        "window_id": cap.window_id
+                                    }));
+                                }
+                                Err(e) => send_err(&mut stdout, &req.id, "capture_error", &format!("Failed to read screenshot: {}", e), true),
+                            }
+                        } else {
+                            let res = run_tesseract_ocr(&cap.path, cap.origin_x, cap.origin_y);
+                            let _ = fs::remove_file(&cap.path);
+                            match res {
+                                Ok(lines) => send_ok(&mut stdout, &req.id, json!({
+                                    "app": cap.app,
+                                    "window_id": cap.window_id,
+                                    "lines": lines
+                                })),
+                                Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
+                            }
                         }
                     }
                     Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
@@ -817,13 +1444,13 @@ fn main() {
             }
             "hud_show" | "hud_hide" | "release_keys" => {
                 if req.method == "release_keys" {
-                    let _ = run_cmd("xdotool", &["keyup", "Shift_L", "Control_L", "Alt_L", "Super_L"]);
+                    release_all_keys();
                 }
                 send_ok(&mut stdout, &req.id, json!({ "ok": true }));
             }
             "ax_snapshot" => {
-                let max_depth = req.params["max_depth"].as_u64().unwrap_or(14) as usize;
-                let max_nodes = req.params["max_nodes"].as_u64().unwrap_or(150) as usize;
+                let max_depth = req.params["max_depth"].as_u64().unwrap_or(14).clamp(1, 64) as usize;
+                let max_nodes = req.params["max_nodes"].as_u64().unwrap_or(150).clamp(1, 2000) as usize;
                 match run_atspi_snapshot(req.params["app"].as_str(), max_depth, max_nodes) {
                     Ok(snap) => send_ok(&mut stdout, &req.id, snap),
                     Err(e) => send_err(&mut stdout, &req.id, "unsupported", &e, false),
@@ -835,5 +1462,6 @@ fn main() {
         }
     }
 
+    release_all_keys();
     let _ = fs::remove_file(&pid_file);
 }

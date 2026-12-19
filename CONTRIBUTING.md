@@ -4,10 +4,10 @@ Thank you for helping build the best cross-platform Computer Use plugin for Goog
 
 ## Repository Layout
 
-- `src/` — Platform-agnostic TypeScript MCP Server, Batch Engine, Snapshot Store, Safety Policy Engine, Antigravity Hooks Runner, and Installer CLI (zero runtime dependencies, Node 22+).
-- `plugin/` — Antigravity Plugin manifest (`plugin.json`, `mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/computer-use/SKILL.md`).
+- `src/` — Platform-agnostic TypeScript MCP Server, Batch Engine, Script Runner, Snapshot Store, Safety Policy Engine, Sidecar HTTP/SSE Console & Telemetry Store, Audit Logger, Antigravity Hooks Runner, and Installer CLI (zero runtime dependencies, Node 22+).
+- `plugin/` — Antigravity Plugin manifest templates (`plugin.json`, `mcp_config.json`, `hooks.json`, `sidecars/hands_console/sidecar.json`, `rules/AGENTS.md`, `skills/computer-use/SKILL.md`, `assets/`).
 - `drivers/macos/` — Native Swift driver (SwiftPM).
-- `drivers/windows/` — Native C# (.NET 8 NativeAOT) driver.
+- `drivers/windows/` — Native C# (.NET 8 self-contained compressed single-file) driver.
 - `drivers/linux/` — Native Rust driver (Cargo).
 - `docs/` — Architecture and Driver Protocol specifications.
 
@@ -21,9 +21,18 @@ npm run typecheck     # Strict TypeScript check
 
 ### Building Platform Drivers
 
-- **macOS**: `npm run build:macos` (requires Swift 5.10+ on macOS 14+)
-- **Windows**: `cd drivers/windows && dotnet publish -c Release -r win-x64`
-- **Linux**: `cd drivers/linux && cargo build --release`
+- **macOS**: `npm run build:macos` (requires Swift 5.10+ on macOS 14+; ad-hoc signs the binary)
+- **Windows**: `cd drivers/windows && dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true`
+- **Linux**: `cd drivers/linux && cargo clippy --all-targets && cargo build --release`
+
+### Keeping Versions in Sync
+When bumping a release version, update all 6 locations so `.github/workflows/release.yml` passes its version check:
+- `package.json` (`version`)
+- `plugin/plugin.json` (`version`)
+- `drivers/linux/Cargo.toml` (`version`)
+- `drivers/macos/Sources/HandsDriverMac/main.swift` (`DRIVER_VERSION`)
+- `drivers/windows/Program.cs` (`DriverVersion`)
+- `drivers/linux/src/main.rs` (`DRIVER_VERSION`)
 
 ## Implementing or Improving a Platform Driver
 

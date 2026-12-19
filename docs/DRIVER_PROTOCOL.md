@@ -48,13 +48,21 @@ Every platform driver (`antigravity-hands-driver-macos`, `antigravity-hands-driv
 
 ### Standard Error Codes
 - `permission_denied` — Missing OS Accessibility or Screen Recording permission.
-- `emergency_stop` — User pressed `Esc` or took over the mouse; automation halted.
+- `emergency_stop` — User pressed `Esc`, triggered Stop, or took over the mouse; automation halted.
+- `policy_blocked` — Blocked by static safety config, Read-Only Observe Mode, App Scope Lock, or destructive-action gate.
 - `window_not_found` — Requested app or `window_id` does not exist.
+- `window_not_visible` — Window is minimized, off-screen, or yielded a blank/black frame.
 - `element_not_found` — Element path/ref/coordinates could not be resolved.
 - `stale_snapshot` — Target window/element changed since snapshot was taken.
+- `focus_mismatch` — Target window/app failed frontmost verification prior to foreground input.
 - `secure_field_refused` — Target element is a password/secure field.
+- `capture_error` — Screenshot or OCR capture failed (including locked display / off-console session).
+- `timeout` — Driver RPC or capture call timed out.
 - `unsupported` — Method or mode is unavailable on this OS/display server.
-- `internal_error` — Unexpected driver failure.
+- `internal_error` — Unexpected driver failure or invalid required parameters.
+
+### Out-of-Band PID Registration & `SIGUSR1` (POSIX)
+POSIX drivers (`macos`, `linux`) MUST install `SIGUSR1` (emergency stop + release modifiers) and `SIGTERM`/`SIGINT` handlers and ignore `SIGPIPE` **before** writing `<run_dir>/antigravity-hands-driver-<pid>.pid` (mode `0600`), where `<run_dir>` defaults to `~/.gemini/antigravity-hands/run` (mode `0700`, overridable via `ANTIGRAVITY_HANDS_RUN_DIR`). Stale PID files whose process returns `ESRCH` are swept on startup.
 
 ## Required Methods
 
@@ -64,7 +72,7 @@ Returns driver version, OS info, capabilities, permission status, and emergency-
   ```json
   {
     "driver": "macos-swift",
-    "version": "0.1.0",
+    "version": "0.8.2",
     "os": "darwin",
     "arch": "arm64",
     "os_version": "15.8.2",
@@ -72,8 +80,9 @@ Returns driver version, OS info, capabilities, permission status, and emergency-
       "accessibility": true,
       "screen_recording": true
     },
-    "capabilities": ["ax_tree", "background_ax", "window_screenshot", "vision_ocr", "hud_glow", "esc_abort", "lossless_clipboard"],
-    "emergency_stopped": false
+    "capabilities": ["ax_tree", "background_ax", "background_pid_input", "background_window_input", "window_screenshot", "som_annotate", "vision_ocr", "native_repeat", "hud_glow", "esc_abort", "sigusr1_stop", "lossless_clipboard"],
+    "emergency_stopped": false,
+    "rss_mb": 21.4
   }
   ```
 
@@ -116,19 +125,19 @@ Extracts a pruned, interactive-first accessibility tree for a window or applicat
 - **Security invariant**: Drivers MUST redact `value` (`null`) and set `is_secure: true` for password/secure fields before returning.
 
 ### 5. `screenshot`
-Captures a single window (preferred, background-safe) or display as PNG/JPEG base64, scaled to `max_width` (default `1280`). Optionally overlays **Set-of-Marks (SoM)** numbered badges (`#1`, `#2`, …) when `annotate: true`.
+Captures a single window (preferred, background-safe) or primary display (when neither `app` nor `window_id` is supplied) as PNG/JPEG base64, scaled to `max_width` (default `1024`). When `app` or `window_id` is explicitly supplied and not found, drivers MUST return `window_not_found` rather than silently capturing the full screen. Optionally overlays **Set-of-Marks (SoM)** numbered badges (`#1`, `#2`, …) when `annotate: true` (returning `marks: []` even if 0 items are detected so callers supersede stale `@m*` snapshots).
 - **Params**: `{ "app"?: string, "window_id"?: number, "max_width"?: number, "format"?: "png" | "jpeg", "annotate"?: boolean, "languages"?: string[] }`
-- **Result**: `{ "mime_type": "image/png", "data_base64": "...", "width": 1280, "height": 800, "logical_bounds": { "x": 0, "y": 0, "width": 1280, "height": 800 }, "scale_x": 1.0, "scale_y": 1.0, "app"?: "Notes", "window_id"?: 567, "marks"?: [{ "ref": "@m1", "index": 1, "source": "ax" | "ocr", "role": "AXButton", "label": "New Note", "bounds": { ... }, "center": { "x": 240, "y": 112 } }] }`
+- **Result**: `{ "mime_type": "image/jpeg" | "image/png", "data_base64": "...", "width": 1024, "height": 640, "logical_bounds": { "x": 0, "y": 0, "width": 1280, "height": 800 }, "scale_x": 0.8, "scale_y": 0.8, "app"?: "Notes", "window_id"?: 567, "sck_circuit_open"?: boolean, "marks"?: [{ "ref": "@m1", "index": 1, "source": "ax" | "ocr", "role": "AXButton", "label": "New Note", "bounds": { ... }, "center": { "x": 240, "y": 112 } }] }`
 
 ### 6. `ocr`
-Runs native OS OCR on a window or display and returns recognized text blocks with clickable logical coordinates.
+Runs native OS OCR on a window or display and returns recognized text blocks with clickable logical coordinates (offset by window origin).
 - **Params**: `{ "app"?: string, "window_id"?: number, "languages"?: string[] }`
-- **Result**: `{ "window_id"?: number, "lines": [{ "text": "Send", "confidence": 0.99, "bounds": { "x": 500, "y": 600, "width": 44, "height": 20 }, "center": { "x": 522, "y": 610 } }] }`
+- **Result**: `{ "app"?: string, "window_id"?: number, "sck_circuit_open"?: boolean, "lines": [{ "text": "Send", "confidence": 0.99, "bounds": { "x": 500, "y": 600, "width": 44, "height": 20 }, "center": { "x": 522, "y": 610 } }] }`
 
 ### 7. `ax_action`
-Performs a background-safe native accessibility action on an element identified by `(pid, window_id, path)`.
-- **Params**: `{ "pid": number, "window_id"?: number, "path": number[], "action": "press" | "set_value" | "focus", "value"?: string }`
-- **Result**: `{ "performed": true, "method": "ax_press" }`
+Performs a background-safe native accessibility action on an element identified by `(pid, window_id, path)`. When `window_id` is supplied, drivers MUST match that exact window (never fall back to an unrelated window).
+- **Params**: `{ "pid": number, "window_id"?: number, "path": number[], "action": "press" | "invoke" | "set_value" | "focus", "value"?: string }`
+- **Result**: `{ "ok": true, "detail": "ax_press" }`
 
 ### 8. `click`
 Performs a mouse click (`left` / `right`, `click_count`: 1 or 2) at logical screen coordinates `(x, y)`. When `background: true` is passed on supported drivers (`background_pid_input` / `background_window_input`), delivers directly to the target window/PID without moving the hardware cursor (`0 px`) or stealing focus.
@@ -148,9 +157,9 @@ Enters UTF-8 text reliably (background Unicode `postToPid` when `background: tru
 - `hotkey`: `{ "keys": string[], "repeat"?: number, "delay_ms"?: number, "background"?: boolean, "pid"?: number, "app"?: string, "window_id"?: number }` (e.g., `["cmd", "k"]`, `["ctrl", "shift", "p"]`)
 
 ### 12. `focus_app` / `capture_focus_state` / `restore_focus_state`
-- `focus_app`: `{ "app"?: string, "pid"?: number, "window_id"?: number }` (when `window_id` is specified, raises ONLY that window without un-minimizing unrelated windows)
-- `capture_focus_state`: Returns `{ "pid": number, "app": string, "cursor": { "x": number, "y": number } }`
-- `restore_focus_state`: Restores previously captured frontmost app and/or cursor coordinates.
+- `focus_app`: `{ "app"?: string, "pid"?: number, "window_id"?: number, "launch"?: boolean }` (when `window_id` is specified, raises ONLY that window without un-minimizing unrelated windows). Result includes `ok`, `app`, `pid`, `window_id`, `bounds`, `is_frontmost?`, `unminimized?`, `relaunched?`.
+- `capture_focus_state`: Returns `{ "pid"?: number, "app"?: string, "window_id"?: number, "cursor"?: { "x": number, "y": number } }`
+- `restore_focus_state`: `{ "pid"?: number, "app"?: string, "window_id"?: number, "cursor"?: { "x": number, "y": number } }` — restores previously captured frontmost window/app and/or cursor coordinates.
 
 ### 13. `hud_show` / `hud_hide` / `release_keys`
 - `hud_show`: `{ "bounds"?: Rect, "status": string, "state"?: "working" | "waiting" | "stopped", "allow_mouse_yield"?: boolean }` — Displays screenshot-invisible window glow and floating status pill; set `allow_mouse_yield: false` during pure background zero-focus steps so human foreground mouse movement does not trigger false emergency stops while `Esc` remains armed.

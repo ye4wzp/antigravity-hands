@@ -30,19 +30,19 @@ Use the `antigravity-hands_cua` MCP tools to inspect and operate desktop apps re
 - `await hands.focus(appOrOpts)` → `{ ok, app, pid, window_id, title, bounds, unminimized, relaunched }` — supports bilingual macOS names (`"Notes"` ↔ `"备忘录"`, `"Calculator"` ↔ `"计算器"`, `"WeChat"` ↔ `"微信"`), cold-launches if closed, un-minimizes Dock windows!
 - `const obs = await hands.observe(appOrOpts)` → `{ snapshot_id, strategy, app, window_id, window_title, window_bounds, ax_count, ocr_count, lines, items, find(strOrRegex, opts?), findItem(strOrRegex, opts?), findBelow(anchor, pattern, opts?), findNear(anchor, pattern, opts?), isNearBottom(refOrItem, marginRatio?), includes(text) }` — batched AX (`@e1..`) + automatic offline CJK/EN OCR (`@m1..`). Each item carries `{ ref, role, label, value, bounds, center }`. Smart matcher automatically prefers short/icon-prefixed button labels (e.g. `"/ Edit"`, `"夕编辑"`, `"上传图片.."`) over long paragraphs. Return `obs.lines` or compact fields, not the raw full object.
 - `await hands.click(refOrOpts)` / `hands.doubleClick(refOrOpts)` / `hands.rightClick(refOrOpts)` — accepts `"@e3"`, `"@m5"`, `"OCR text"`, or `{ ref?, app?, window_id?, label?, role?, ocr_text?, exclude_text?, x?, y?, allow_destructive?, prefer_background? }`. On macOS, defaults to **zero-focus background delivery** (`AXPress` on native apps or window-routed `CGEventPostToPid` on Chrome/Electron/OCR/coords with `0 px` cursor warp & `0` focus steals); pass `{ prefer_background: false }` to force a foreground click. Before opening a dropdown near the bottom edge, check `obs.isNearBottom(item)` and scroll down slightly so popovers aren't clipped.
-- `await hands.type(text, refOrOpts?)` — on macOS, defaults to **zero-focus background delivery** (`AXSetValue` or Unicode `CGEventPostToPid` for ASCII/CJK without touching the user's clipboard); automatically falls back to foreground lossless clipboard paste when `prefer_background: false`, `method: "clipboard"`, or sending astral emoji to browsers. Refuses password fields.
-- `await hands.key(keyOrChord, { app?, window_id?, modifiers?, repeat?, delay_ms?, prefer_background? })` — e.g. `hands.key(["cmd", "n"])` or `hands.key("pagedown", { app: "Google Chrome", repeat: 29, delay_ms: 35 })`. Delivers in background when `app`/`window_id` is known on macOS.
-- `await hands.scroll(x, y, deltaY, { app?, window_id?, delta_x?, repeat?, delay_ms?, prefer_background? })` / `await hands.drag(x1, y1, x2, y2, durationMs?, { app?, window_id?, prefer_background? })` — zero-focus background delivery on macOS when target `app`/`window_id` is known (`0 px` cursor move).
-- `await hands.wait(ms)` / `await hands.waitFor({ app?, ocr_text?, label?, role?, timeout_ms? })`
+- `await hands.type(text, refOrOpts?)` (or `hands.type({ text, ref?, app?, window_id?, clear_first?, method?, prefer_background? })`) — on macOS, defaults to **zero-focus background delivery** (`AXSetValue` or Unicode `CGEventPostToPid` for ASCII/CJK without touching the user's clipboard); automatically falls back to foreground lossless clipboard paste when `prefer_background: false`, `method: "clipboard"`, or sending astral emoji to browsers. Refuses password fields.
+- `await hands.key(keyOrChord, { app?, window_id?, modifiers?, repeat?, delay_ms?, prefer_background? })` (or `hands.key({ key|keys, ... })`) — e.g. `hands.key(["cmd", "n"])` or `hands.key("pagedown", { app: "Google Chrome", repeat: 29, delay_ms: 35 })`. Delivers in background when `app`/`window_id` is known on macOS.
+- `await hands.scroll(x, y, deltaY, { app?, window_id?, delta_x?, repeat?, delay_ms?, prefer_background? })` (or `hands.scroll({ x, y, delta_y?, ... })`) / `await hands.drag(x1, y1, x2, y2, durationMs?, { app?, window_id?, prefer_background? })` — zero-focus background delivery on macOS when target `app`/`window_id` is known (`0 px` cursor move).
+- `await hands.wait(ms)` / `await hands.waitFor({ app?, window_id?, ocr_text?, label?, role?, timeout_ms? })` — inherits the script's active `app`/`window_id` when omitted and aborts cleanly on script timeout.
 - `await hands.screenshot({ app?, window_id?, annotate?: true, max_width?: 1024, format?: "jpeg"|"png" })` — streams live to **Hands Live Console** and attaches the image to the tool result!
 - Persistent `state` object survives across `hands_script` turns; `log(...)` records short trace messages.
 
 ### Single-Step Tools (only when a 1-call lookup suffices)
 - `hands_list_windows({ app?, include_minimized?: true })`
-- `hands_observe({ app?, window_id?, mode?: "auto"|"ax"|"ocr"|"both" })`
+- `hands_observe({ app?, window_id?, mode?: "auto"|"ax"|"ocr"|"both", include_ocr?: boolean })`
 - `hands_screenshot({ app?, window_id?, annotate?: true, max_width?: 1024 })`
 - `hands_focus_app({ app?, window_id?, launch?: true })`
-- `hands_status({ reset_emergency_stop?: false })`
+- `hands_status({ reset_emergency_stop?: false })` — also reports recent 24h runtime audit anomaly counts (`antigravity-hands report` for details)
 
 ## Speed & Safety Heuristics
 

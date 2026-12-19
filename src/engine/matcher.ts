@@ -41,7 +41,7 @@ function isRegExpLike(val: unknown): val is RegExp {
 }
 
 function toSafeRegex(re: RegExp): RegExp {
-  const flags = re.flags.replace(/g/g, "");
+  const flags = re.flags.replace(/[gy]/g, "");
   return new RegExp(re.source, flags);
 }
 
@@ -59,7 +59,7 @@ function matchesExclude(text: string, exclude?: string | RegExp): boolean {
 
 const MIN_FUZZY_NEEDLE_LEN = 5;
 const MAX_FUZZY_HAYSTACK_LEN = 240;
-const TRAILING_SINGLE_ASCII_TOKEN_RE = /(?:^|\s)([a-z])$/i;
+const SINGLE_ASCII_TOKEN_RE = /(?:^|[^a-z0-9])([a-z])(?=$|[^a-z0-9])/gi;
 
 /**
  * Finds the minimum edit-distance substring match of `needle` inside `haystack`
@@ -69,10 +69,13 @@ function bestFuzzySubstring(
   needle: string,
   haystack: string,
   maxDist: number
-): { dist: number; matched: string } | null {
+): { dist: number; start: number; end: number; matched: string } | null {
   const n = needle.length;
   const m = haystack.length;
-  if (n === 0 || m === 0 || m > MAX_FUZZY_HAYSTACK_LEN || maxDist <= 0) return null;
+  if (n === 0 || m === 0 || n > MAX_FUZZY_HAYSTACK_LEN || m > MAX_FUZZY_HAYSTACK_LEN || maxDist <= 0) {
+    return null;
+  }
+  if (n > m + maxDist) return null;
 
   let prevDist = new Int32Array(m + 1);
   let prevStart = new Int32Array(m + 1);
@@ -124,7 +127,7 @@ function bestFuzzySubstring(
     }
   }
   if (bestDist > maxDist) return null;
-  return { dist: bestDist, matched: haystack.slice(bestStart, bestEnd) };
+  return { dist: bestDist, start: bestStart, end: bestEnd, matched: haystack.slice(bestStart, bestEnd) };
 }
 
 /**
@@ -142,23 +145,39 @@ function scoreFuzzyFallback(needle: string, cleanLow: string, rawLow: string): n
   const hit = bestFuzzySubstring(needle, cleanLow, maxDist);
   if (!hit || !hit.matched) return -1;
 
+  // Do not slice an ASCII word/identifier in half (e.g., matching "versio" inside "versio2" to bypass digit checks)
+  const asciiAlnum = /[a-z0-9]/i;
+  if (asciiAlnum.test(needle[0]!) && hit.start > 0 && asciiAlnum.test(cleanLow[hit.start - 1]!)) {
+    return -1;
+  }
+  if (
+    asciiAlnum.test(needle[needle.length - 1]!) &&
+    hit.end < cleanLow.length &&
+    asciiAlnum.test(cleanLow[hit.end]!)
+  ) {
+    return -1;
+  }
+
   const sim = 1 - hit.dist / needle.length;
   if (sim < 0.8) return -1;
 
-  // Never conflate distinct numbers (e.g., "Page 1" vs "Page 2", "第 10 页" vs "第 11 页").
+  // Never conflate distinct numbers (e.g., "Page 1" vs "Page 2", "第 10 页" vs "第 11 页", "version" vs "versio2").
+  // Allow classic single-glyph OCR confusions (0/o, 1/i/l) ONLY when embedded inside a word in an all-letter query.
   const needleDigits = needle.replace(/\D+/g, "");
+  const matchedDigits = hit.matched.replace(/\D+/g, "");
   if (needleDigits.length > 0) {
-    const matchedDigits = hit.matched.replace(/\D+/g, "");
     if (needleDigits !== matchedDigits) return -1;
-  }
-
-  // Never conflate trailing single-letter discriminators (e.g., "Option A" vs "Option B").
-  const needleTail = TRAILING_SINGLE_ASCII_TOKEN_RE.exec(needle);
-  if (needleTail) {
-    const matchedTail = TRAILING_SINGLE_ASCII_TOKEN_RE.exec(hit.matched.trim());
-    if (!matchedTail || matchedTail[1]!.toLowerCase() !== needleTail[1]!.toLowerCase()) {
+  } else if (matchedDigits.length > 0) {
+    if (/[^01]/.test(matchedDigits) || /(?:^|[^a-z])[01]|[01](?=$|[^a-z])/i.test(hit.matched)) {
       return -1;
     }
+  }
+
+  // Never conflate standalone single-letter discriminators anywhere (e.g., "Option A" vs "Option B", "A team" vs "B team").
+  const extractSingleTokens = (s: string): string =>
+    Array.from(s.matchAll(SINGLE_ASCII_TOKEN_RE), (m) => m[1]!.toLowerCase()).join(",");
+  if (extractSingleTokens(needle) !== extractSingleTokens(hit.matched)) {
+    return -1;
   }
 
   const ratio = Math.min(1, hit.matched.length / Math.max(1, rawLow.length));
@@ -226,8 +245,9 @@ export function scoreTextMatch(
     const before = idx === 0 ? " " : rawLow[idx - 1] ?? " ";
     const after =
       idx + needle.length >= rawLow.length ? " " : rawLow[idx + needle.length] ?? " ";
-    const isAsciiWord = /^[a-z0-9]/.test(needle);
-    if (!isAsciiWord || (!/[a-z0-9]/.test(before) && !/[a-z0-9]/.test(after))) {
+    const startsAscii = /^[a-z0-9]/.test(needle);
+    const endsAscii = /[a-z0-9]$/.test(needle);
+    if ((!startsAscii || !/[a-z0-9]/.test(before)) && (!endsAscii || !/[a-z0-9]/.test(after))) {
       boundaryBonus = 120;
     }
   }

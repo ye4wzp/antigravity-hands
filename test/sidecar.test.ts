@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -111,8 +112,9 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
       const unauthStop = await fetch(`${url}/api/stop`, { method: "POST" });
       assert.equal(unauthStop.status, 401);
 
-      // 3. Health + Windows endpoints
-      const healthRes = await fetch(`${url}/api/health`);
+      // 3. Health + Windows endpoints (require token on all /api/* routes)
+      const authHeaders = { "X-Sidecar-Token": "secret-sidecar-token" };
+      const healthRes = await fetch(`${url}/api/health`, { headers: authHeaders });
       assert.equal(healthRes.status, 200);
       const healthJson = (await healthRes.json()) as {
         ok: boolean;
@@ -121,7 +123,7 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
       assert.equal(healthJson.ok, true);
       assert.equal(healthJson.health.driver, "mock-driver");
 
-      const winRes = await fetch(`${url}/api/windows`);
+      const winRes = await fetch(`${url}/api/windows`, { headers: authHeaders });
       assert.equal(winRes.status, 200);
       const winJson = (await winRes.json()) as { ok: boolean; windows: unknown[] };
       assert.equal(winJson.windows.length, 1);
@@ -144,7 +146,7 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
       assert.equal(capJson.frame.annotated, true);
       assert.equal(capJson.frame.marks_count, 1);
 
-      const frameRes = await fetch(`${url}/api/frame`);
+      const frameRes = await fetch(`${url}/api/frame`, { headers: authHeaders });
       assert.equal(frameRes.status, 200);
       assert.equal(frameRes.headers.get("content-type"), "image/jpeg");
       const frameBytes = Buffer.from(await frameRes.arrayBuffer());
@@ -192,12 +194,14 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
         body: JSON.stringify({ app: "Calculator", annotate: false }),
       });
       assert.equal(cap2Res.status, 200);
-      const stateAfter2 = (await (await fetch(`${url}/api/state`)).json()) as {
+      const stateAfter2 = (await (await fetch(`${url}/api/state`, { headers: authHeaders })).json()) as {
         state: { frame_history: Array<{ id: string; app: string }> };
       };
       assert.equal(stateAfter2.state.frame_history.length, 2);
       const firstId = stateAfter2.state.frame_history[0]!.id;
-      const replayRes = await fetch(`${url}/api/frame?id=${encodeURIComponent(firstId)}`);
+      const replayRes = await fetch(`${url}/api/frame?id=${encodeURIComponent(firstId)}`, {
+        headers: authHeaders,
+      });
       assert.equal(replayRes.status, 200);
 
       // 7. Live Read-Only Observe Mode blocks mutating scripts while allowing observe/screenshot
@@ -358,7 +362,9 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
 
       // /api/frame?id=<liveFrameId> serves the live JPEG directly from latest-frame.bin
       const liveId = livePayload.state.latest_frame!.id;
-      const frameRes = await fetch(`${url}/api/frame?id=${encodeURIComponent(liveId)}`);
+      const frameRes = await fetch(`${url}/api/frame?id=${encodeURIComponent(liveId)}`, {
+        headers: { "X-Sidecar-Token": "live-token" },
+      });
       assert.equal(frameRes.status, 200);
       const frameBytes = Buffer.from(await frameRes.arrayBuffer());
       assert.equal(frameBytes[0], 0xff);
@@ -498,15 +504,164 @@ describe("Antigravity.app Hands Live Console Sidecar", () => {
         "expected automatic fallback to app-level screenshot(Google Chrome, undefined)"
       );
 
-      const stateRes = (await (await fetch(`${url}/api/state`)).json()) as {
+      const stateRes = (await (
+        await fetch(`${url}/api/state`, { headers: { "X-Sidecar-Token": "stale-token" } })
+      ).json()) as {
         live_stream: { frames_streamed: number; last_error: string | null };
-        diagnostics: { anomaly_counts: Record<string, number> };
+        diagnostics: {
+          anomaly_counts: Record<string, number>;
+          error_counts?: Record<string, number>;
+          error_ops?: number;
+        };
       };
       assert.ok(stateRes.live_stream.frames_streamed >= 1);
       assert.equal(stateRes.live_stream.last_error, null);
-      assert.equal(stateRes.diagnostics.anomaly_counts.capture_error ?? 0, 0);
+      assert.equal(stateRes.diagnostics.error_counts?.capture_error ?? 0, 0);
+      assert.equal(stateRes.diagnostics.anomaly_counts.hard_error ?? 0, 0);
+      assert.equal(stateRes.diagnostics.error_ops ?? 0, 0);
     } finally {
       sseAbort.abort();
+      await sidecar.stop();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces fail-closed auth on all GET /api/*, Host/Origin/Content-Type checks, SafetyPolicyEngine, frame ID validation, and clearHistory", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-hands-sec-"));
+    const telemetry = new TelemetryStore({
+      dir: tmpDir,
+      auditDir: path.join(tmpDir, "logs"),
+      enabled: true,
+    });
+    const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x09, 0xff, 0xd9]).toString("base64");
+    let shotAppOverride: string | undefined;
+    const secDriver: IDriverClient = {
+      async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+        if (method === "screenshot") {
+          return {
+            app: shotAppOverride ?? (typeof params?.app === "string" ? params.app : "Notes"),
+            window_id: 101,
+            width: 800,
+            height: 600,
+            logical_bounds: { x: 0, y: 0, width: 800, height: 600 },
+            mime_type: "image/jpeg",
+            data_base64: tinyJpeg,
+            marks: [],
+          } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+
+    const sidecar = new HandsSidecarServer({
+      port: 0,
+      token: "   ", // empty/whitespace must fail closed to an auto-generated CSPRNG token
+      telemetry,
+      safety: new SafetyPolicyEngine(),
+      driverFactory: () => secDriver,
+      writeServerInfo: false,
+      liveStream: false,
+    });
+
+    try {
+      const { url, port } = await sidecar.start();
+      assert.equal(sidecar.isTokenAutoGenerated(), true);
+      const token = sidecar.getToken();
+      assert.ok(token.length >= 24, "auto-generated token should have strong entropy");
+      const auth = { "X-Sidecar-Token": token };
+
+      // 1. Every GET /api/* requires token and never emits wildcard CORS
+      for (const ep of [
+        "/api/health",
+        "/api/state",
+        "/api/windows",
+        "/api/frame",
+        "/api/events",
+        "/api/diagnostics",
+      ]) {
+        const res = await fetch(`${url}${ep}`);
+        assert.equal(res.status, 401, `expected 401 for unauthenticated GET ${ep}`);
+        assert.equal(res.headers.get("access-control-allow-origin"), null);
+      }
+
+      // 2. /ui.html never echoes the token when unauthenticated
+      const anonHtml = await (await fetch(`${url}/ui.html`)).text();
+      assert.equal(anonHtml.includes(token), false, "unauthenticated HTML must not leak token");
+
+      // 3. Cross-origin Origin returns 403
+      const badOrigin = await fetch(`${url}/api/state`, {
+        headers: { ...auth, Origin: "https://evil.example" },
+      });
+      assert.equal(badOrigin.status, 403);
+
+      // 4. Invalid Host header returns 403
+      const badHostStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/api/state",
+            method: "GET",
+            headers: { Host: "evil.example:9999", "X-Sidecar-Token": token },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode ?? 0);
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(badHostStatus, 403);
+
+      // 5. Non-JSON POST Content-Type returns 415
+      const badCt = await fetch(`${url}/api/policy`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "text/plain" },
+        body: "read_only=true",
+      });
+      assert.equal(badCt.status, 415);
+
+      // 6. SafetyPolicyEngine blocks credential manager pre-call on capture, live, and focus
+      for (const [ep, body] of [
+        ["/api/capture", { app: "1Password" }],
+        ["/api/live", { app: "1Password 7" }],
+        ["/api/focus", { app: "Keychain Access" }],
+      ] as const) {
+        const res = await fetch(`${url}${ep}`, {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        assert.equal(res.status, 403, `expected 403 blocking ${body.app} on ${ep}`);
+      }
+
+      // 7. Post-call shot.app block rejects unexpected blocked-app screenshot
+      shotAppOverride = "1Password";
+      const postBlock = await fetch(`${url}/api/capture`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "Notes" }),
+      });
+      assert.equal(postBlock.status, 403);
+      shotAppOverride = undefined;
+
+      // 8. Valid capture, then verify unsafe/missing frame IDs return 404 (no fallback to latest-frame)
+      const okCap = await fetch(`${url}/api/capture`, {
+        method: "POST",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ app: "Notes" }),
+      });
+      assert.equal(okCap.status, 200);
+      assert.equal((await fetch(`${url}/api/frame?id=../etc/passwd`, { headers: auth })).status, 404);
+      assert.equal((await fetch(`${url}/api/frame?id=fr-doesnotexist`, { headers: auth })).status, 404);
+
+      // 9. POST /api/clear removes latest-frame.bin too
+      const clearRes = await fetch(`${url}/api/clear`, { method: "POST", headers: auth });
+      assert.equal(clearRes.status, 200);
+      assert.equal((await fetch(`${url}/api/frame`, { headers: auth })).status, 404);
+    } finally {
       await sidecar.stop();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

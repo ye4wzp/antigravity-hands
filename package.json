@@ -38,7 +38,7 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "prepublishOnly": "npm run typecheck && npm test",
     "doctor": "node dist/cli.js doctor",
-    "clean": "rm -rf dist dist-test"
+    "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('dist-test',{recursive:true,force:true});\""
   },
   "keywords": [
     "antigravity",
@@ -50,7 +50,13 @@
     "linux",
     "accessibility",
     "gui-automation",
-    "ai-agent"
+    "ai-agent",
+    "mcp-server",
+    "model-context-protocol",
+    "ocr",
+    "cua",
+    "desktop-automation",
+    "screen-control"
   ],
   "devDependencies": {
     "@types/node": "^22.10.0",

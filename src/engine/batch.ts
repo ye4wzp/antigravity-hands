@@ -159,8 +159,51 @@ export function formatScreenshotMetaCompact(
   return lines.join("\n");
 }
 
+function isFatalBackgroundError(err: unknown): boolean {
+  if (!(err instanceof HandsError)) return false;
+  return (
+    err.code === "emergency_stop" ||
+    err.code === "permission_denied" ||
+    err.code === "policy_blocked" ||
+    err.code === "secure_field_refused" ||
+    err.code === "timeout" ||
+    err.code === "internal_error"
+  );
+}
+
+const APP_ALIAS_GROUPS: string[][] = [
+  ["safari", "safari浏览器"],
+  ["notes", "备忘录"],
+  ["calculator", "计算器"],
+  ["finder", "访达"],
+  ["wechat", "微信"],
+  ["terminal", "终端"],
+  ["system settings", "system preferences", "系统设置"],
+  ["mail", "邮件"],
+  ["calendar", "日历"],
+  ["reminders", "提醒事项"],
+  ["music", "音乐"],
+  ["photos", "照片"],
+  ["messages", "信息"],
+  ["preview", "预览"],
+  ["activity monitor", "活动监视器"],
+  ["lark", "feishu", "飞书"],
+];
+
+function appNamesEquivalent(a: string, b: string): boolean {
+  const na = a.trim().toLowerCase();
+  const nb = b.trim().toLowerCase();
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  for (const group of APP_ALIAS_GROUPS) {
+    if (group.includes(na) && group.includes(nb)) return true;
+  }
+  return false;
+}
+
 export class HandsEngine {
   private bgPidInputSupported: boolean | null = null;
+  private bgPidProbePromise: Promise<boolean> | null = null;
 
   constructor(
     private readonly driver: IDriverClient,
@@ -175,11 +218,24 @@ export class HandsEngine {
 
   public async supportsBackgroundPidInput(): Promise<boolean> {
     if (this.bgPidInputSupported !== null) return this.bgPidInputSupported;
-    const h = await this.driver.call<DriverHealth>("health").catch(() => null);
-    this.bgPidInputSupported = Boolean(
-      Array.isArray(h?.capabilities) && h.capabilities.includes("background_pid_input")
-    );
-    return this.bgPidInputSupported;
+    if (this.bgPidProbePromise) return this.bgPidProbePromise;
+    this.bgPidProbePromise = this.driver
+      .call<DriverHealth>("health")
+      .then((h) => {
+        const supported = Boolean(
+          Array.isArray(h?.capabilities) && h.capabilities.includes("background_pid_input")
+        );
+        // Only cache on a valid health response (never permanently cache false on transient failure)
+        if (h && Array.isArray(h.capabilities)) {
+          this.bgPidInputSupported = supported;
+        }
+        return supported;
+      })
+      .catch(() => false)
+      .finally(() => {
+        this.bgPidProbePromise = null;
+      });
+    return this.bgPidProbePromise;
   }
 
   public async willUseBackgroundPid(
@@ -234,7 +290,7 @@ export class HandsEngine {
     const scopeLock = this.telemetry.getTempAllowedApps();
     if (
       scopeLock.length > 0 &&
-      !scopeLock.some((allowed) => app.toLowerCase().includes(allowed.toLowerCase()))
+      !scopeLock.some((allowed) => appNamesEquivalent(app, allowed))
     ) {
       throw new HandsError({
         code: "policy_blocked",
@@ -268,11 +324,7 @@ export class HandsEngine {
       return state.window_id === expectedWindowId;
     }
     if (expectedApp && state.app) {
-      const exp = expectedApp.trim().toLowerCase();
-      const cur = state.app.trim().toLowerCase();
-      if (exp && cur && (cur === exp || cur.includes(exp) || exp.includes(cur))) {
-        return true;
-      }
+      return appNamesEquivalent(expectedApp, state.app);
     }
     return false;
   }
@@ -304,6 +356,7 @@ export class HandsEngine {
       windowConfirmed &&
       this.appMatchesFocus(target.app, target.pid, before, target.window_id)
     ) {
+      if (before?.app) this.assertAppAllowedWithRuntime(before.app);
       return;
     }
 
@@ -328,28 +381,70 @@ export class HandsEngine {
 
     await sleep(80);
 
-    if (focusRes && focusRes.is_frontmost === false) {
+    if (!focusRes || focusRes.ok === false || focusRes.is_frontmost === false) {
       throw new HandsError({
         code: "focus_mismatch",
-        message: `Refused input: target "${target.app ?? focusRes.app ?? "window"}" did not become frontmost. Aborted to prevent sending input to the wrong app.`,
+        message: `Refused input: target "${target.app ?? focusRes?.app ?? "window"}"${target.window_id ? ` (#${target.window_id})` : ""} did not become frontmost. Aborted to prevent sending input to the wrong app.`,
         retryable: true,
       });
     }
+    if (focusRes.app) {
+      this.assertAppAllowedWithRuntime(focusRes.app);
+    }
 
-    const after = await this.driver
+    let after = await this.driver
       .call<FocusState>("capture_focus_state")
       .catch(() => null);
-    const afterValid = Boolean(after && (after.app || typeof after.pid === "number"));
-    if (afterValid) {
-      const expectedApp = focusRes?.app ?? target.app;
-      const expectedPid = focusRes?.pid ?? target.pid;
-      const expectedWin = focusRes?.window_id ?? target.window_id;
+    let afterValid = Boolean(after && (after.app || typeof after.pid === "number"));
+    // Fail closed if driver supported capture_focus_state before focus_app but failed after.
+    if (!afterValid && beforeValid) {
+      throw new HandsError({
+        code: "focus_mismatch",
+        message: `Refused input: could not verify frontmost window after focusing "${focusRes.app ?? target.app ?? "window"}".`,
+        retryable: true,
+      });
+    }
+    if (afterValid && after) {
+      if (after.app) this.assertAppAllowedWithRuntime(after.app);
+      const expectedApp = focusRes.app ?? target.app;
+      const expectedPid = focusRes.pid ?? target.pid;
+      // Only enforce exact window_id when the caller explicitly requested one (prevents
+      // false mismatches when focus_app picks largest-area window while z-order is another
+      // window/sheet of the exact same PID).
+      const explicitWin = target.window_id;
+      const expectedWin = explicitWin ? (focusRes.window_id ?? explicitWin) : undefined;
       if (!this.appMatchesFocus(expectedApp, expectedPid, after, expectedWin)) {
-        throw new HandsError({
-          code: "focus_mismatch",
-          message: `Refused input: expected "${expectedApp ?? `pid:${expectedPid}`}"${expectedPid ? ` (pid ${expectedPid})` : ""} to be frontmost, but "${after!.app ?? `pid:${after!.pid}`}"${typeof after!.pid === "number" ? ` (pid ${after!.pid})` : ""} is active. Aborted to avoid typing or clicking into the wrong app.`,
-          retryable: true,
-        });
+        // Retry once when same PID is already frontmost (macOS window raise can lag 1 frame)
+        if (expectedPid && after.pid === expectedPid && expectedWin) {
+          await this.driver
+            .call<FocusAppResult>("focus_app", {
+              pid: expectedPid,
+              window_id: expectedWin,
+              launch: false,
+            })
+            .catch(() => null);
+          await sleep(90);
+          after = await this.driver.call<FocusState>("capture_focus_state").catch(() => after);
+          afterValid = Boolean(after && (after.app || typeof after.pid === "number"));
+        }
+        if (afterValid && after && !this.appMatchesFocus(expectedApp, expectedPid, after, expectedWin)) {
+          // If the exact same PID is genuinely frontmost and focus_app confirmed activation,
+          // a remaining window_id difference (e.g. attached sheet/modal/popover/PiP) still
+          // belongs to the target process — do NOT reject when PIDs match and app matches.
+          const samePidActive = Boolean(
+            expectedPid &&
+              typeof after.pid === "number" &&
+              after.pid === expectedPid &&
+              focusRes.is_frontmost === true
+          );
+          if (!samePidActive) {
+            throw new HandsError({
+              code: "focus_mismatch",
+              message: `Refused input: expected "${expectedApp ?? `pid:${expectedPid}`}"${expectedPid ? ` (pid ${expectedPid}${expectedWin ? `, #${expectedWin}` : ""})` : expectedWin ? ` (#${expectedWin})` : ""} to be frontmost, but "${after.app ?? `pid:${after.pid}`}"${typeof after.pid === "number" ? ` (pid ${after.pid}${typeof after.window_id === "number" ? `, #${after.window_id}` : ""})` : ""} is active. Aborted to avoid typing or clicking into the wrong app.`,
+              retryable: true,
+            });
+          }
+        }
       }
     }
   }
@@ -361,11 +456,11 @@ export class HandsEngine {
     max_nodes?: number;
     include_menubar?: boolean;
   }): Promise<StoredSnapshot> {
-    this.safety.assertAppAllowed(params.app);
+    this.assertAppAllowedWithRuntime(params.app);
     const raw = await this.driver.call<AxSnapshotResult>("ax_snapshot", params);
-    this.safety.assertAppAllowed(raw.app);
+    this.assertAppAllowedWithRuntime(raw.app);
     const sanitized = this.safety.sanitizeSnapshot(raw);
-    return this.snapshots.save(sanitized);
+    return this.snapshots.save(sanitized, "ax");
   }
 
   /**
@@ -401,7 +496,7 @@ export class HandsEngine {
           max_depth: params.max_depth ?? 20,
           max_nodes: params.max_nodes ?? 200,
         });
-        this.safety.assertAppAllowed(raw.app);
+        this.assertAppAllowedWithRuntime(raw.app);
         axRaw = this.safety.sanitizeSnapshot(raw);
       } catch (err) {
         if (
@@ -423,7 +518,7 @@ export class HandsEngine {
       (mode === "auto" && (!axRaw || axCount < minAx));
 
     if (!needsOcr && axRaw) {
-      const saved = this.snapshots.save(axRaw);
+      const saved = this.snapshots.save(axRaw, "ax");
       this.telemetry.recordEvent({
         tool: "hands_observe",
         mode: "observe",
@@ -455,11 +550,18 @@ export class HandsEngine {
         window_id: axRaw?.window_id ?? params.window_id,
         languages: params.languages ?? ["zh-Hans", "zh-Hant", "en-US"],
       });
+      if (ocrRes.app) {
+        this.assertAppAllowedWithRuntime(ocrRes.app);
+      }
     } catch (err) {
       if (
         !axRaw ||
         mode === "ocr" ||
-        (err instanceof HandsError && err.code === "window_not_visible")
+        (err instanceof HandsError &&
+          (err.code === "window_not_visible" ||
+            err.code === "emergency_stop" ||
+            err.code === "permission_denied" ||
+            err.code === "policy_blocked"))
       ) {
         throw err;
       }
@@ -475,8 +577,8 @@ export class HandsEngine {
     };
 
     const merged = ocrRes
-      ? this.snapshots.mergeOcrLines(base, ocrRes.lines)
-      : this.snapshots.save(base);
+      ? this.snapshots.mergeOcrLines(base, ocrRes.lines, axRaw ? "both" : "ocr")
+      : this.snapshots.save(base, "ax");
     const ocrCount = Math.max(0, merged.nodes.length - axCount);
 
     const strategy = axRaw && ocrCount > 0 ? "ax+ocr" : axRaw ? "ax" : "ocr";
@@ -533,7 +635,7 @@ export class HandsEngine {
     languages?: string[];
   }): Promise<{ shot: ScreenshotResult; snapshot_id?: string }> {
     const start = Date.now();
-    this.safety.assertAppAllowed(params.app);
+    this.assertAppAllowedWithRuntime(params.app);
     const shot = await this.driver.call<ScreenshotResult>("screenshot", {
       app: params.app,
       window_id: params.window_id,
@@ -542,16 +644,22 @@ export class HandsEngine {
       annotate: params.annotate ?? false,
       languages: params.languages ?? ["zh-Hans", "zh-Hant", "en-US"],
     });
+    if (shot.app) {
+      this.assertAppAllowedWithRuntime(shot.app);
+    }
 
     let snapshotId: string | undefined;
-    if (params.annotate && shot.marks && shot.marks.length > 0) {
+    if (params.annotate) {
+      const marks = shot.marks ?? [];
       const saved = this.snapshots.saveMarks({
         app: shot.app ?? params.app ?? "Desktop",
         window_id: shot.window_id ?? params.window_id,
         window_bounds: shot.logical_bounds,
-        marks: shot.marks,
+        marks,
       });
-      snapshotId = saved.snapshot_id;
+      if (marks.length > 0) {
+        snapshotId = saved.snapshot_id;
+      }
     }
 
     const appName = shot.app ?? params.app ?? "Desktop";
@@ -640,10 +748,7 @@ export class HandsEngine {
         });
         return res?.delivery ?? "background_pid";
       } catch (err) {
-        if (
-          err instanceof HandsError &&
-          (err.code === "emergency_stop" || err.code === "permission_denied")
-        ) {
+        if (isFatalBackgroundError(err)) {
           throw err;
         }
         return null;
@@ -657,6 +762,9 @@ export class HandsEngine {
         window_id: params.window_id,
         languages: ["zh-Hans", "zh-Hant", "en-US"],
       });
+      if (ocr.app) {
+        this.assertAppAllowedWithRuntime(ocr.app);
+      }
       const hit = pickBestOcrLine(ocr.lines, params.ocr_text, {
         exclude: params.exclude_text,
       });
@@ -792,7 +900,7 @@ export class HandsEngine {
             ref: resolvedNode.ref,
           };
         } catch (err) {
-          if (err instanceof HandsError && err.code === "emergency_stop") {
+          if (isFatalBackgroundError(err)) {
             throw err;
           }
         }
@@ -997,7 +1105,7 @@ export class HandsEngine {
             ref: resolvedNode.ref,
           };
         } catch (err) {
-          if (err instanceof HandsError && err.code === "emergency_stop") {
+          if (isFatalBackgroundError(err)) {
             throw err;
           }
         }
@@ -1066,10 +1174,7 @@ export class HandsEngine {
           ref: resolvedNode?.ref,
         };
       } catch (err) {
-        if (
-          err instanceof HandsError &&
-          (err.code === "emergency_stop" || err.code === "permission_denied")
-        ) {
+        if (isFatalBackgroundError(err)) {
           throw err;
         }
       }
@@ -1183,12 +1288,7 @@ export class HandsEngine {
         });
         return res;
       } catch (err) {
-        if (
-          err instanceof HandsError &&
-          (err.code === "emergency_stop" ||
-            err.code === "permission_denied" ||
-            err.code === "internal_error")
-        ) {
+        if (isFatalBackgroundError(err)) {
           throw err;
         }
       }
@@ -1253,10 +1353,7 @@ export class HandsEngine {
         });
         return res;
       } catch (err) {
-        if (
-          err instanceof HandsError &&
-          (err.code === "emergency_stop" || err.code === "permission_denied")
-        ) {
+        if (isFatalBackgroundError(err)) {
           throw err;
         }
       }
@@ -1324,10 +1421,7 @@ export class HandsEngine {
         });
         return res;
       } catch (err) {
-        if (
-          err instanceof HandsError &&
-          (err.code === "emergency_stop" || err.code === "permission_denied")
-        ) {
+        if (isFatalBackgroundError(err)) {
           throw err;
         }
       }
@@ -1361,19 +1455,42 @@ export class HandsEngine {
     ocr_text?: string;
     timeout_ms?: number;
     poll_ms?: number;
+    signal?: AbortSignal;
   }): Promise<{ matched: boolean; elapsed_ms: number; snapshot_id?: string; ref?: string; ocr_match?: unknown }> {
-    const timeoutMs = params.timeout_ms ?? 8000;
-    const pollMs = Math.max(150, params.poll_ms ?? 350);
+    const hasSelector = Boolean(
+      (typeof params.ocr_text === "string" && params.ocr_text.trim()) ||
+        (typeof params.label === "string" && params.label.trim()) ||
+        (typeof params.role === "string" && params.role.trim())
+    );
+    if (!hasSelector) {
+      throw new HandsError({
+        code: "internal_error",
+        message: "wait_for requires at least one of ocr_text, label, or role.",
+        retryable: false,
+      });
+    }
+    const rawTimeout = params.timeout_ms ?? 8000;
+    const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(0, Math.min(120_000, rawTimeout)) : 8000;
+    const pollMs = Math.max(150, Math.min(10_000, params.poll_ms ?? 350));
     const start = Date.now();
 
     while (Date.now() - start <= timeoutMs) {
+      this.assertNotStopped();
+      if (params.signal?.aborted) {
+        throw new HandsError({
+          code: "timeout",
+          message: "wait_for aborted because parent script timed out.",
+          retryable: true,
+        });
+      }
       if (params.ocr_text) {
-        this.safety.assertAppAllowed(params.app);
+        this.assertAppAllowedWithRuntime(params.app);
         const ocr = await this.driver.call<OcrResult>("ocr", {
           app: params.app,
           window_id: params.window_id,
           languages: ["zh-Hans", "zh-Hant", "en-US"],
         });
+        if (ocr.app) this.assertAppAllowedWithRuntime(ocr.app);
         const hit = pickBestOcrLine(ocr.lines, params.ocr_text);
         if (hit) {
           return {
@@ -1383,26 +1500,35 @@ export class HandsEngine {
           };
         }
       } else {
-        const snap = await this.takeSnapshot({
+        // Avoid evicting the caller's 24-slot SnapshotStore on every unmatched poll iteration;
+        // only persist the snapshot once the selector matches.
+        this.assertAppAllowedWithRuntime(params.app);
+        const raw = await this.driver.call<AxSnapshotResult>("ax_snapshot", {
           app: params.app,
           window_id: params.window_id,
         });
-        const hit = this.snapshots.findSemantic(snap, {
+        this.assertAppAllowedWithRuntime(raw.app);
+        const sanitized = this.safety.sanitizeSnapshot(raw);
+        const tempSnap: StoredSnapshot = { ...sanitized, snapshot_id: "_probe", captured_at: Date.now(), modality: "ax" };
+        const hit = this.snapshots.findSemantic(tempSnap, {
           app: params.app,
           window_id: params.window_id,
           label: params.label,
           role: params.role,
         });
         if (hit) {
+          const saved = this.snapshots.save(sanitized, "ax");
           return {
             matched: true,
             elapsed_ms: Date.now() - start,
-            snapshot_id: snap.snapshot_id,
+            snapshot_id: saved.snapshot_id,
             ref: hit.ref,
           };
         }
       }
-      await sleep(pollMs);
+      const remaining = timeoutMs - (Date.now() - start);
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollMs, remaining));
     }
 
     throw new HandsError({
@@ -1450,7 +1576,12 @@ export class HandsEngine {
         const step = params.steps[i]!;
         const stepStart = Date.now();
 
-        if ("app" in step && step.app) activeApp = step.app;
+        if ("app" in step && step.app) {
+          if (activeApp && !appNamesEquivalent(step.app, activeApp)) {
+            activeWindowId = undefined;
+          }
+          activeApp = step.app;
+        }
         if ("window_id" in step && step.window_id !== undefined) {
           activeWindowId = step.window_id;
         }
@@ -1546,7 +1677,8 @@ export class HandsEngine {
 
       let finalObserve: ObserveResult | undefined;
       if (params.final_observe) {
-        const delayMs = params.final_observe_delay_ms ?? 300;
+        const rawDelay = params.final_observe_delay_ms ?? 300;
+        const delayMs = Number.isFinite(rawDelay) ? Math.max(0, Math.min(30_000, rawDelay)) : 300;
         if (delayMs > 0) await sleep(delayMs);
         finalObserve = await this.observe({
           app: activeApp,
@@ -1621,9 +1753,9 @@ export class HandsEngine {
       case "right_click":
         return `${step.action} ${step.ref ?? step.ocr_text ?? step.label ?? `(${step.x},${step.y})`}`;
       case "type_text":
-        return `type ${step.text.length} chars`;
+        return `type ${typeof step.text === "string" ? step.text.length : 0} chars`;
       case "hotkey":
-        return `hotkey ${step.keys.join("+")}`;
+        return `hotkey ${Array.isArray(step.keys) ? step.keys.join("+") : ""}`;
       case "press_key":
       case "key":
         return `key ${step.keys ? step.keys.join("+") : (step.key ?? "")}`;
@@ -1663,14 +1795,14 @@ export class HandsEngine {
     );
     if (!hasTarget) return true;
     const targetApp = ("app" in step && step.app) ? step.app : activeApp;
-    if (
-      dropsInactiveBackgroundPidEvents(targetApp) &&
-      step.action !== "key" &&
-      step.action !== "press_key"
-    ) {
-      return true;
-    }
-    return !(await this.supportsBackgroundPidInput());
+    const targetWin = ("window_id" in step && step.window_id !== undefined) ? step.window_id : activeWindowId;
+    const kind: "mouse" | "type" | "key" =
+      step.action === "type_text"
+        ? "type"
+        : step.action === "key" || step.action === "press_key" || step.action === "hotkey"
+          ? "key"
+          : "mouse";
+    return !(await this.canUseBackgroundPid(true, { app: targetApp, window_id: targetWin }, kind));
   }
 
   private async executeStep(
@@ -1694,7 +1826,7 @@ export class HandsEngine {
           ...step,
           app: step.app ?? (step.ref ? undefined : fallbackApp),
           window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
-          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          snapshot_id: step.snapshot_id,
           button: step.button ?? "left",
           click_count: step.click_count ?? 1,
         });
@@ -1703,7 +1835,7 @@ export class HandsEngine {
           ...step,
           app: step.app ?? (step.ref ? undefined : fallbackApp),
           window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
-          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          snapshot_id: step.snapshot_id,
           button: "left",
           click_count: 2,
         });
@@ -1712,7 +1844,7 @@ export class HandsEngine {
           ...step,
           app: step.app ?? (step.ref ? undefined : fallbackApp),
           window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
-          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          snapshot_id: step.snapshot_id,
           button: "right",
           click_count: 1,
         });
@@ -1721,7 +1853,7 @@ export class HandsEngine {
           ...step,
           app: step.app ?? (step.ref ? undefined : fallbackApp),
           window_id: step.window_id ?? (step.ref ? undefined : fallbackWindowId),
-          snapshot_id: step.snapshot_id ?? fallbackSnapshotId,
+          snapshot_id: step.snapshot_id,
         });
       case "press_key":
       case "key":
@@ -1771,15 +1903,29 @@ export class HandsEngine {
           duration_ms: step.duration_ms ?? 250,
           prefer_background: step.prefer_background,
         });
-      case "wait":
-        await sleep(Math.min(30_000, Math.max(0, step.ms)));
-        return { waited_ms: step.ms };
+      case "wait": {
+        const clampedMs = Number.isFinite(step.ms) ? Math.min(30_000, Math.max(0, step.ms)) : 0;
+        await sleep(clampedMs);
+        return { waited_ms: clampedMs };
+      }
       case "wait_for":
-        return this.waitFor(step);
+        return this.waitFor({
+          ...step,
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? (!step.app ? fallbackWindowId : undefined),
+        });
       case "observe":
-        return this.observe(step);
+        return this.observe({
+          ...step,
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? (!step.app ? fallbackWindowId : undefined),
+        });
       case "ax_snapshot": {
-        const snap = await this.takeSnapshot(step);
+        const snap = await this.takeSnapshot({
+          ...step,
+          app: step.app ?? fallbackApp,
+          window_id: step.window_id ?? (!step.app ? fallbackWindowId : undefined),
+        });
         return {
           snapshot_id: snap.snapshot_id,
           window_bounds: snap.window_bounds,
@@ -1787,12 +1933,22 @@ export class HandsEngine {
           compact: SnapshotStore.formatCompact(snap),
         };
       }
-      case "ocr":
-        this.safety.assertAppAllowed(step.app);
-        return this.driver.call("ocr", {
-          app: step.app,
-          window_id: step.window_id,
+      case "ocr": {
+        const targetApp = step.app ?? fallbackApp;
+        this.assertAppAllowedWithRuntime(targetApp);
+        const ocr = await this.driver.call<OcrResult>("ocr", {
+          app: targetApp,
+          window_id: step.window_id ?? (!step.app ? fallbackWindowId : undefined),
           languages: step.languages,
+        });
+        if (ocr.app) this.assertAppAllowedWithRuntime(ocr.app);
+        return ocr;
+      }
+      default:
+        throw new HandsError({
+          code: "internal_error",
+          message: `Unknown batch step action: "${String((step as { action?: unknown }).action ?? "")}".`,
+          retryable: false,
         });
     }
   }

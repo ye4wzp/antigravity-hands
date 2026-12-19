@@ -1,7 +1,8 @@
 {
-  "command": "node",
+  "command": "npx",
   "args": [
-    "../../runtime/dist/cli.js",
+    "-y",
+    "antigravity-hands",
     "sidecar"
   ],
   "restart_policy": "always",

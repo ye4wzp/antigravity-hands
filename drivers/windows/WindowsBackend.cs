@@ -25,6 +25,8 @@ internal static class Win32Native
     public const int WH_KEYBOARD_LL = 13;
     public const int WM_KEYDOWN = 0x0100;
     public const int VK_ESCAPE = 0x1B;
+    public const int LLKHF_LOWER_IL_INJECTED = 0x02;
+    public const int LLKHF_INJECTED = 0x10;
     public const uint MOUSEEVENTF_WHEEL = 0x0800;
     public const uint MOUSEEVENTF_HWHEEL = 0x1000;
 
@@ -81,6 +83,7 @@ internal static class Win32Native
     [DllImport("user32.dll")] public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
     [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hhk);
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
 }
 
 internal static class WindowsBackend
@@ -89,7 +92,13 @@ internal static class WindowsBackend
     private static volatile bool _hudVisible;
 
     public static bool IsEmergencyStopped => _emergencyStopped;
+    public static bool IsHudVisible => _hudVisible;
     public static void ResetStop() => _emergencyStopped = false;
+    public static void MarkEmergencyStopped()
+    {
+        if (_hudVisible) _emergencyStopped = true;
+    }
+
     public static void TriggerStop()
     {
         if (_hudVisible)
@@ -100,6 +109,28 @@ internal static class WindowsBackend
     }
 
     public static void SetHudVisible(bool visible) => _hudVisible = visible;
+
+    private static string? GetProcessNameSafe(uint pid)
+    {
+        if (pid == 0) return null;
+        try
+        {
+            using var proc = Process.GetProcessById((int)pid);
+            return proc.ProcessName;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string? GetForegroundAppName()
+    {
+        var fg = Win32Native.GetForegroundWindow();
+        if (fg == IntPtr.Zero) return null;
+        Win32Native.GetWindowThreadProcessId(fg, out var pid);
+        return GetProcessNameSafe(pid);
+    }
 
     public static void EnsureNotStopped()
     {
@@ -132,9 +163,7 @@ internal static class WindowsBackend
             Win32Native.GetWindowText(hWnd, sb, sb.Capacity);
             var title = sb.ToString();
 
-            string appName;
-            try { appName = Process.GetProcessById((int)pid).ProcessName; }
-            catch { appName = $"pid:{pid}"; }
+            string appName = GetProcessNameSafe(pid) ?? $"pid:{pid}";
 
             if (!string.IsNullOrEmpty(needle) && !appName.ToLowerInvariant().Contains(needle))
                 return true;
@@ -182,6 +211,12 @@ internal static class WindowsBackend
             unminimized = true;
         }
         Win32Native.SetForegroundWindow(hWnd);
+        bool isFrontmost = Win32Native.GetForegroundWindow() == hWnd;
+        if (!isFrontmost)
+        {
+            Thread.Sleep(25);
+            isFrontmost = Win32Native.GetForegroundWindow() == hWnd;
+        }
         var fresh = ListWindows(null, true).FirstOrDefault(w => w.WindowId == target.WindowId) ?? target;
         return new
         {
@@ -191,6 +226,7 @@ internal static class WindowsBackend
             window_id = fresh.WindowId,
             title = fresh.Title,
             bounds = fresh.Bounds,
+            is_frontmost = isFrontmost,
             unminimized,
             relaunched = false,
             detail = $"Focused {fresh.App} (#{fresh.WindowId})"
@@ -200,23 +236,27 @@ internal static class WindowsBackend
     public static object CaptureFocusState()
     {
         var fg = Win32Native.GetForegroundWindow();
-        Win32Native.GetWindowThreadProcessId(fg, out var pid);
+        uint pid = 0;
+        if (fg != IntPtr.Zero)
+        {
+            Win32Native.GetWindowThreadProcessId(fg, out pid);
+        }
         Win32Native.GetCursorPos(out var pt);
-        string? appName = null;
-        try { appName = Process.GetProcessById((int)pid).ProcessName; } catch { }
+        string? appName = GetProcessNameSafe(pid);
         return new
         {
-            pid = (int)pid,
+            pid = pid > 0 ? (int?)pid : null,
             app = appName,
+            window_id = fg != IntPtr.Zero ? (long?)fg.ToInt64() : null,
             cursor = new PointDto(pt.X, pt.Y)
         };
     }
 
-    public static object RestoreFocusState(int? pid, string? app, PointDto? cursor)
+    public static object RestoreFocusState(int? pid, string? app, long? windowId, PointDto? cursor)
     {
-        if (pid.HasValue || !string.IsNullOrWhiteSpace(app))
+        if (windowId.HasValue || pid.HasValue || !string.IsNullOrWhiteSpace(app))
         {
-            try { FocusWindow(app, pid, null); } catch { }
+            try { FocusWindow(app, pid, windowId); } catch { }
         }
         if (cursor is not null)
         {
@@ -234,14 +274,15 @@ internal static class WindowsBackend
         bool isRight = string.Equals(button, "right", StringComparison.OrdinalIgnoreCase);
         uint downFlag = isRight ? 0x0008u : 0x0002u;
         uint upFlag = isRight ? 0x0010u : 0x0004u;
+        int count = Math.Clamp(clickCount, 1, 10);
 
-        for (int i = 0; i < Math.Max(1, clickCount); i++)
+        for (int i = 0; i < count; i++)
         {
             EnsureNotStopped();
             SendMouseFlags(downFlag);
             Thread.Sleep(25);
             SendMouseFlags(upFlag);
-            if (i + 1 < clickCount) Thread.Sleep(40);
+            if (i + 1 < count) Thread.Sleep(40);
         }
 
         if (restoreCursor) Win32Native.SetCursorPos(prev.X, prev.Y);
@@ -258,21 +299,27 @@ internal static class WindowsBackend
     public static object Drag(double x1, double y1, double x2, double y2, int durationMs)
     {
         EnsureNotStopped();
+        int dur = Math.Clamp(durationMs, 60, 15000);
         Win32Native.SetCursorPos((int)Math.Round(x1), (int)Math.Round(y1));
         Thread.Sleep(20);
         SendMouseFlags(0x0002u);
 
-        int steps = Math.Clamp(durationMs / 15, 8, 40);
-        int delay = Math.Max(5, durationMs / steps);
-        for (int i = 1; i <= steps; i++)
+        try
         {
-            EnsureNotStopped();
-            double t = i / (double)steps;
-            Win32Native.SetCursorPos((int)Math.Round(x1 + (x2 - x1) * t), (int)Math.Round(y1 + (y2 - y1) * t));
-            Thread.Sleep(delay);
+            int steps = Math.Clamp(dur / 15, 8, 40);
+            int delay = Math.Max(5, dur / steps);
+            for (int i = 1; i <= steps; i++)
+            {
+                EnsureNotStopped();
+                double t = i / (double)steps;
+                Win32Native.SetCursorPos((int)Math.Round(x1 + (x2 - x1) * t), (int)Math.Round(y1 + (y2 - y1) * t));
+                Thread.Sleep(delay);
+            }
         }
-
-        SendMouseFlags(0x0004u);
+        finally
+        {
+            SendMouseFlags(0x0004u);
+        }
         return new { ok = true };
     }
 
@@ -315,25 +362,96 @@ internal static class WindowsBackend
             Thread.Sleep(40);
             SendVk(0x08); // Backspace
             Thread.Sleep(40);
+            EnsureNotStopped();
         }
 
-        string? backup = null;
+        if (string.IsNullOrEmpty(text))
+        {
+            return new { ok = true, detail = clearFirst ? "Cleared field (empty text)" : "No text to type" };
+        }
+
+        string? backupText = null;
+        bool hadText = false;
+        bool hadAnyData = false;
+        System.Windows.Forms.DataObject? backupData = null;
+        uint seqAfterSet = 0;
+
         RunSta(() =>
         {
-            if (System.Windows.Forms.Clipboard.ContainsText())
-                backup = System.Windows.Forms.Clipboard.GetText();
+            var dobj = System.Windows.Forms.Clipboard.GetDataObject();
+            if (dobj is not null)
+            {
+                var formats = dobj.GetFormats(false);
+                hadAnyData = formats.Length > 0;
+                if (System.Windows.Forms.Clipboard.ContainsText())
+                {
+                    hadText = true;
+                    backupText = System.Windows.Forms.Clipboard.GetText();
+                }
+                else if (hadAnyData)
+                {
+                    var copy = new System.Windows.Forms.DataObject();
+                    bool copiedAny = false;
+                    foreach (var fmt in formats)
+                    {
+                        try
+                        {
+                            var val = dobj.GetData(fmt, false);
+                            if (val is not null)
+                            {
+                                copy.SetData(fmt, false, val);
+                                copiedAny = true;
+                            }
+                        }
+                        catch
+                        {
+                            // Skip delayed or non-cloneable clipboard formats
+                        }
+                    }
+                    if (copiedAny) backupData = copy;
+                }
+            }
             System.Windows.Forms.Clipboard.SetText(text);
+            seqAfterSet = Win32Native.GetClipboardSequenceNumber();
         });
 
-        Thread.Sleep(30);
-        SendCombo(new ushort[] { 0x11 }, 0x56); // Ctrl+V
-        Thread.Sleep(90);
-
-        RunSta(() =>
+        try
         {
-            if (backup is not null) System.Windows.Forms.Clipboard.SetText(backup);
-            else System.Windows.Forms.Clipboard.Clear();
-        });
+            EnsureNotStopped();
+            Thread.Sleep(30);
+            EnsureNotStopped();
+            SendCombo(new ushort[] { 0x11 }, 0x56); // Ctrl+V
+            Thread.Sleep(90);
+        }
+        finally
+        {
+            try
+            {
+                if (Win32Native.GetClipboardSequenceNumber() == seqAfterSet)
+                {
+                    RunSta(() =>
+                    {
+                        if (hadText && backupText is not null)
+                        {
+                            if (backupText.Length > 0) System.Windows.Forms.Clipboard.SetText(backupText);
+                            else System.Windows.Forms.Clipboard.Clear();
+                        }
+                        else if (backupData is not null)
+                        {
+                            System.Windows.Forms.Clipboard.SetDataObject(backupData, true);
+                        }
+                        else if (!hadAnyData)
+                        {
+                            System.Windows.Forms.Clipboard.Clear();
+                        }
+                    });
+                }
+            }
+            catch
+            {
+                // Best-effort clipboard restore must not mask the primary error
+            }
+        }
 
         return new { ok = true, detail = $"Typed {text.Length} chars via lossless clipboard" };
     }
@@ -373,12 +491,17 @@ internal static class WindowsBackend
 
     public static async Task<object> CaptureAndOcrAsync(string? app, long? windowId, bool runOcr, int maxWidth, bool annotate)
     {
-        var wins = ListWindows(null, true);
-        WindowInfoDto? target = windowId.HasValue
-            ? wins.FirstOrDefault(w => w.WindowId == windowId.Value)
-            : !string.IsNullOrWhiteSpace(app)
-                ? wins.FirstOrDefault(w => w.App.Contains(app, StringComparison.OrdinalIgnoreCase))
-                : wins.FirstOrDefault(w => w.IsFrontmost);
+        WindowInfoDto? target = null;
+        if (windowId.HasValue || !string.IsNullOrWhiteSpace(app))
+        {
+            var wins = ListWindows(null, true);
+            target = windowId.HasValue
+                ? wins.FirstOrDefault(w => w.WindowId == windowId.Value)
+                : wins.FirstOrDefault(w => w.App.Equals(app, StringComparison.OrdinalIgnoreCase))
+                    ?? wins.FirstOrDefault(w => w.App.Contains(app!, StringComparison.OrdinalIgnoreCase));
+            if (target is null)
+                throw new DriverException("window_not_found", "Requested Windows target window not found.", retryable: true);
+        }
 
         Rectangle rect;
         Bitmap bmp;
@@ -388,8 +511,14 @@ internal static class WindowsBackend
             bmp = new Bitmap(Math.Max(1, rect.Width), Math.Max(1, rect.Height), PixelFormat.Format32bppArgb);
             using var g = Graphics.FromImage(bmp);
             var hdc = g.GetHdc();
-            Win32Native.PrintWindow(new IntPtr(target.WindowId), hdc, 2);
-            g.ReleaseHdc(hdc);
+            try
+            {
+                Win32Native.PrintWindow(new IntPtr(target.WindowId), hdc, 2);
+            }
+            finally
+            {
+                g.ReleaseHdc(hdc);
+            }
         }
         else
         {
@@ -409,72 +538,77 @@ internal static class WindowsBackend
             }
 
             Bitmap output = bmp;
-            if (maxWidth > 0 && bmp.Width > maxWidth)
+            try
             {
-                var h = Math.Max(1, (int)Math.Round(bmp.Height * (maxWidth / (double)bmp.Width)));
-                output = new Bitmap(bmp, new Size(maxWidth, h));
-            }
-
-            double scaleX = rect.Width > 0 ? output.Width / (double)rect.Width : 1.0;
-            double scaleY = rect.Height > 0 ? output.Height / (double)rect.Height : 1.0;
-
-            List<object>? marks = null;
-            if (annotate && ocrLines.Count > 0)
-            {
-                marks = new List<object>();
-                using var g = Graphics.FromImage(output);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                using var pen = new Pen(Color.FromArgb(220, 235, 130, 16), 1.5f);
-                using var fill = new SolidBrush(Color.FromArgb(230, 235, 130, 16));
-                using var font = new Font("Segoe UI", 9f, FontStyle.Bold);
-
-                int idx = 0;
-                foreach (var line in ocrLines.Take(80))
+                if (maxWidth > 0 && bmp.Width > maxWidth)
                 {
-                    idx++;
-                    RectDto b = line.bounds;
-                    PointDto c = line.center;
-                    float rx = (float)((b.X - rect.X) * scaleX);
-                    float ry = (float)((b.Y - rect.Y) * scaleY);
-                    float rw = Math.Max(12f, (float)(b.Width * scaleX));
-                    float rh = Math.Max(12f, (float)(b.Height * scaleY));
-                    g.DrawRectangle(pen, rx, ry, rw, rh);
-                    g.FillRectangle(fill, rx, Math.Max(0, ry - 2), 20, 15);
-                    g.DrawString(idx.ToString(), font, Brushes.White, rx + 2, Math.Max(0, ry - 2));
-
-                    marks.Add(new
-                    {
-                        @ref = $"@m{idx}",
-                        index = idx,
-                        source = "ocr",
-                        role = "OCRText",
-                        label = (string)line.text,
-                        bounds = b,
-                        center = c
-                    });
+                    var h = Math.Max(1, (int)Math.Round(bmp.Height * (maxWidth / (double)bmp.Width)));
+                    output = new Bitmap(bmp, new Size(maxWidth, h));
                 }
+
+                double scaleX = rect.Width > 0 ? output.Width / (double)rect.Width : 1.0;
+                double scaleY = rect.Height > 0 ? output.Height / (double)rect.Height : 1.0;
+
+                List<object>? marks = annotate ? new List<object>() : null;
+                if (annotate && marks is not null && ocrLines.Count > 0)
+                {
+                    using var g = Graphics.FromImage(output);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    using var pen = new Pen(Color.FromArgb(220, 235, 130, 16), 1.5f);
+                    using var fill = new SolidBrush(Color.FromArgb(230, 235, 130, 16));
+                    using var font = new Font("Segoe UI", 9f, FontStyle.Bold);
+
+                    int idx = 0;
+                    foreach (var line in ocrLines.Take(80))
+                    {
+                        idx++;
+                        RectDto b = line.bounds;
+                        PointDto c = line.center;
+                        float rx = (float)((b.X - rect.X) * scaleX);
+                        float ry = (float)((b.Y - rect.Y) * scaleY);
+                        float rw = Math.Max(12f, (float)(b.Width * scaleX));
+                        float rh = Math.Max(12f, (float)(b.Height * scaleY));
+                        g.DrawRectangle(pen, rx, ry, rw, rh);
+                        g.FillRectangle(fill, rx, Math.Max(0, ry - 2), 20, 15);
+                        g.DrawString(idx.ToString(), font, Brushes.White, rx + 2, Math.Max(0, ry - 2));
+
+                        marks.Add(new
+                        {
+                            @ref = $"@m{idx}",
+                            index = idx,
+                            source = "ocr",
+                            role = "OCRText",
+                            label = (string)line.text,
+                            bounds = b,
+                            center = c
+                        });
+                    }
+                }
+
+                using var outMs = new MemoryStream();
+                output.Save(outMs, ImageFormat.Png);
+                var b64 = Convert.ToBase64String(outMs.ToArray());
+                var width = output.Width;
+                var height = output.Height;
+
+                return new
+                {
+                    mime_type = "image/png",
+                    data_base64 = b64,
+                    width,
+                    height,
+                    logical_bounds = new RectDto(rect.X, rect.Y, rect.Width, rect.Height),
+                    scale_x = scaleX,
+                    scale_y = scaleY,
+                    app = target?.App,
+                    window_id = target?.WindowId,
+                    marks
+                };
             }
-
-            using var outMs = new MemoryStream();
-            output.Save(outMs, ImageFormat.Png);
-            var b64 = Convert.ToBase64String(outMs.ToArray());
-            var width = output.Width;
-            var height = output.Height;
-            if (!ReferenceEquals(output, bmp)) output.Dispose();
-
-            return new
+            finally
             {
-                mime_type = "image/png",
-                data_base64 = b64,
-                width,
-                height,
-                logical_bounds = new RectDto(rect.X, rect.Y, rect.Width, rect.Height),
-                scale_x = scaleX,
-                scale_y = scaleY,
-                app = target?.App,
-                window_id = target?.WindowId,
-                marks
-            };
+                if (!ReferenceEquals(output, bmp)) output.Dispose();
+            }
         }
     }
 
@@ -485,7 +619,7 @@ internal static class WindowsBackend
         ms.Position = 0;
         using var ras = ms.AsRandomAccessStream();
         var decoder = await BitmapDecoder.CreateAsync(ras);
-        var sbmp = await decoder.GetSoftwareBitmapAsync();
+        using var sbmp = await decoder.GetSoftwareBitmapAsync();
         var engine = OcrEngine.TryCreateFromUserProfileLanguages();
         if (engine is null) return new List<dynamic>();
 
@@ -515,7 +649,7 @@ internal static class WindowsBackend
 
     public static void ReleaseAllModifiers()
     {
-        ushort[] mods = [0x10, 0x11, 0x12, 0x5B, 0x5C];
+        ushort[] mods = [0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
         var inputs = mods.Select(vk => new Win32Native.INPUT
         {
             type = 1,
@@ -560,6 +694,17 @@ internal static class WindowsBackend
             "f1" => 0x70, "f2" => 0x71, "f3" => 0x72, "f4" => 0x73,
             "f5" => 0x74, "f6" => 0x75, "f7" => 0x76, "f8" => 0x77,
             "f9" => 0x78, "f10" => 0x79, "f11" => 0x7A, "f12" => 0x7B,
+            "-" or "minus" => 0xBD,
+            "=" or "equal" or "equals" => 0xBB,
+            "[" or "bracketleft" => 0xDB,
+            "]" or "bracketright" => 0xDD,
+            "\\" or "backslash" => 0xDC,
+            ";" or "semicolon" => 0xBA,
+            "'" or "quote" or "apostrophe" => 0xDE,
+            "," or "comma" => 0xBC,
+            "." or "period" => 0xBE,
+            "/" or "slash" => 0xBF,
+            "`" or "grave" or "backquote" => 0xC0,
             _ => throw new DriverException("unsupported", $"Unknown Windows key: {key}")
         };
     }

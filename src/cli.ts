@@ -22,7 +22,7 @@ Usage:
   antigravity-hands doctor [--report]            Verify driver, OS permissions & recent health
   antigravity-hands report [--hours <n> | --days <n>] [--json]
                                                  Show runtime audit & anomaly report
-  antigravity-hands hook <stop|post-tool-use>    Run Antigravity lifecycle hook
+  antigravity-hands hook stop                    Run Antigravity Stop cleanup hook
   antigravity-hands --version                    Show version
 `);
 }
@@ -32,8 +32,10 @@ function parseScope(args: string[]): InstallScope {
     return "workspace";
   }
   const idx = args.indexOf("--scope");
-  if (idx !== -1 && args[idx + 1] === "workspace") {
-    return "workspace";
+  if (idx !== -1) {
+    const val = args[idx + 1];
+    if (val === "workspace" || val === "global") return val;
+    throw new Error(`Invalid --scope value "${val ?? ""}". Expected "global" or "workspace".`);
   }
   return "global";
 }
@@ -68,7 +70,9 @@ async function main(): Promise<void> {
       if (waitForPending) {
         await transport.waitForIdle();
       }
-      await driver.call("release_keys").catch(() => undefined);
+      if (driver.hasRunningProcess()) {
+        await driver.call("release_keys", undefined, 1000).catch(() => undefined);
+      }
       await driver.close();
       process.exit(0);
     };
@@ -82,13 +86,16 @@ async function main(): Promise<void> {
 
   if (cmd === "sidecar") {
     const portIdx = args.indexOf("--port");
-    const portVal =
-      portIdx !== -1 && args[portIdx + 1]
-        ? Number.parseInt(args[portIdx + 1]!, 10)
-        : undefined;
-    await runSidecarCli({
-      port: Number.isFinite(portVal) ? portVal : undefined,
-    });
+    let portVal: number | undefined;
+    if (portIdx !== -1) {
+      const raw = args[portIdx + 1] ?? "";
+      const parsed = Number.parseInt(raw, 10);
+      if (!/^\d+$/.test(raw) || parsed < 0 || parsed > 65535) {
+        throw new Error(`Invalid --port value "${raw}". Expected an integer 0..65535.`);
+      }
+      portVal = parsed;
+    }
+    await runSidecarCli({ port: portVal });
     return;
   }
 

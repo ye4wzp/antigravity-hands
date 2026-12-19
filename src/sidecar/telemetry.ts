@@ -90,6 +90,49 @@ export interface TelemetryState {
 
 const MAX_EVENTS = 80;
 const MAX_FRAME_HISTORY = 12;
+const MANAGED_FRAME_FILE_RE = /^(?:fr|lv)-[a-zA-Z0-9_-]{3,64}\.bin$/;
+const FRAME_PRUNE_GRACE_MS = 5_000;
+const LOCK_STALE_MS = 5_000;
+const LOCK_WAIT_MS = 600;
+const SLEEP_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+interface ControlState {
+  emergency_stopped: boolean;
+  emergency_reason: string | null;
+  runtime_policy: RuntimePolicyState;
+}
+
+function createEmptyControl(): ControlState {
+  return {
+    emergency_stopped: false,
+    emergency_reason: null,
+    runtime_policy: {
+      read_only: false,
+      temp_allowed_apps: [],
+    },
+  };
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isFinite(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function sleepSyncMs(ms: number): void {
+  try {
+    Atomics.wait(SLEEP_ARR, 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback
+    }
+  }
+}
 
 export function getDefaultTelemetryDir(): string {
   const override = process.env.ANTIGRAVITY_HANDS_TELEMETRY_DIR?.trim();
@@ -126,10 +169,10 @@ function createEmptyState(): TelemetryState {
 }
 
 function atomicWrite(filePath: string, data: string | Buffer): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmpPath, data);
+    fs.writeFileSync(tmpPath, data, { mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } finally {
     try {
@@ -147,10 +190,14 @@ function isSafeFrameId(id: string): boolean {
 export class TelemetryStore {
   public readonly dir: string;
   public readonly statePath: string;
+  public readonly controlPath: string;
+  public readonly lockPath: string;
   public readonly framePath: string;
   public readonly framesDir: string;
   public readonly enabled: boolean;
   public readonly audit: AuditLogger;
+  private lastKnownState: TelemetryState | null = null;
+  private lastKnownControl: ControlState | null = null;
 
   constructor(options?: {
     dir?: string;
@@ -163,6 +210,8 @@ export class TelemetryStore {
     this.enabled = options?.enabled ?? (!runningUnderNodeTest || hasExplicitDir);
     this.dir = options?.dir ?? getDefaultTelemetryDir();
     this.statePath = path.join(this.dir, "state.json");
+    this.controlPath = path.join(this.dir, "control.json");
+    this.lockPath = path.join(this.dir, ".state.lock");
     this.framePath = path.join(this.dir, "latest-frame.bin");
     this.framesDir = path.join(this.dir, "frames");
     this.audit =
@@ -173,53 +222,178 @@ export class TelemetryStore {
       });
   }
 
-  public readState(): TelemetryState {
-    if (!this.enabled) return createEmptyState();
+  private withLock<T>(fn: () => T): { acquired: boolean; value?: T } {
     try {
-      if (!fs.existsSync(this.statePath)) {
-        return createEmptyState();
+      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    } catch {
+      return { acquired: false };
+    }
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    let fd: number | null = null;
+    while (fd === null) {
+      try {
+        fd = fs.openSync(this.lockPath, "wx", 0o600);
+        fs.writeFileSync(fd, `${process.pid}\n`, "utf8");
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code !== "EEXIST") {
+          return { acquired: false };
+        }
+        // Reclaim stale lock left by a crashed process
+        try {
+          const st = fs.statSync(this.lockPath);
+          const age = Date.now() - st.mtimeMs;
+          let ownerDead = false;
+          try {
+            const rawPid = fs.readFileSync(this.lockPath, "utf8").trim();
+            if (/^\d+$/.test(rawPid)) {
+              const ownerPid = Number.parseInt(rawPid, 10);
+              if (ownerPid !== process.pid && !isPidAlive(ownerPid)) {
+                ownerDead = true;
+              }
+            }
+          } catch {
+            // ignore
+          }
+          if (ownerDead || age > LOCK_STALE_MS) {
+            fs.rmSync(this.lockPath, { force: true });
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          return { acquired: false };
+        }
+        sleepSyncMs(8);
       }
+    }
+    try {
+      return { acquired: true, value: fn() };
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+      try {
+        fs.rmSync(this.lockPath, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private normalizePolicy(raw: unknown): RuntimePolicyState {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { read_only: false, temp_allowed_apps: [] };
+    }
+    const obj = raw as Partial<RuntimePolicyState>;
+    return {
+      read_only: Boolean(obj.read_only),
+      temp_allowed_apps: Array.isArray(obj.temp_allowed_apps)
+        ? obj.temp_allowed_apps.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+        : [],
+    };
+  }
+
+  private readStateFile(): { state: TelemetryState; ok: boolean; missing: boolean } {
+    try {
       const raw = fs.readFileSync(this.statePath, "utf8");
-      if (!raw.trim()) return createEmptyState();
-      const parsed = JSON.parse(raw) as Partial<TelemetryState>;
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { state: createEmptyState(), ok: false, missing: false };
+      }
+      const p = parsed as Partial<TelemetryState>;
       const base = createEmptyState();
-      const history = Array.isArray(parsed.frame_history)
-        ? parsed.frame_history.slice(-MAX_FRAME_HISTORY)
-        : parsed.latest_frame
-          ? [parsed.latest_frame]
+      const history = Array.isArray(p.frame_history)
+        ? p.frame_history.slice(-MAX_FRAME_HISTORY)
+        : p.latest_frame
+          ? [p.latest_frame]
           : [];
-      return {
+      const merged: TelemetryState = {
         ...base,
-        ...parsed,
-        runtime_policy: {
-          read_only: Boolean(parsed.runtime_policy?.read_only),
-          temp_allowed_apps: Array.isArray(parsed.runtime_policy?.temp_allowed_apps)
-            ? parsed.runtime_policy!.temp_allowed_apps.filter((a) => typeof a === "string" && a.trim().length > 0)
-            : [],
-        },
+        ...p,
+        runtime_policy: this.normalizePolicy(p.runtime_policy),
         stats: {
           ...base.stats,
-          ...(parsed.stats ?? {}),
+          ...(p.stats && typeof p.stats === "object" ? p.stats : {}),
         },
         frame_history: history,
-        events: Array.isArray(parsed.events) ? parsed.events.slice(-MAX_EVENTS) : [],
+        events: Array.isArray(p.events) ? p.events.slice(-MAX_EVENTS) : [],
       };
-    } catch {
-      return createEmptyState();
+      this.lastKnownState = merged;
+      return { state: merged, ok: true, missing: false };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { state: createEmptyState(), ok: true, missing: true };
+      }
+      return { state: createEmptyState(), ok: false, missing: false };
     }
+  }
+
+  private readControlFile(legacyState?: { state: TelemetryState; ok: boolean }): {
+    control: ControlState;
+    ok: boolean;
+    missing: boolean;
+  } {
+    try {
+      const raw = fs.readFileSync(this.controlPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return { control: createEmptyControl(), ok: false, missing: false };
+      }
+      const p = parsed as Partial<ControlState>;
+      const ctrl: ControlState = {
+        emergency_stopped: Boolean(p.emergency_stopped),
+        emergency_reason: typeof p.emergency_reason === "string" ? p.emergency_reason : null,
+        runtime_policy: this.normalizePolicy(p.runtime_policy),
+      };
+      this.lastKnownControl = ctrl;
+      return { control: ctrl, ok: true, missing: false };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        // Backward compatibility with pre-control.json state.json
+        const st = legacyState ?? this.readStateFile();
+        if (!st.ok) {
+          return { control: createEmptyControl(), ok: false, missing: false };
+        }
+        const ctrl: ControlState = {
+          emergency_stopped: Boolean(st.state.emergency_stopped),
+          emergency_reason: typeof st.state.emergency_reason === "string" ? st.state.emergency_reason : null,
+          runtime_policy: this.normalizePolicy(st.state.runtime_policy),
+        };
+        this.lastKnownControl = ctrl;
+        return { control: ctrl, ok: true, missing: true };
+      }
+      return { control: createEmptyControl(), ok: false, missing: false };
+    }
+  }
+
+  public readState(): TelemetryState {
+    if (!this.enabled) return createEmptyState();
+    const stRes = this.readStateFile();
+    const base = stRes.ok ? stRes.state : (this.lastKnownState ? { ...this.lastKnownState } : createEmptyState());
+    const ctrlRes = this.readControlFile(stRes);
+    const ctrl = ctrlRes.ok ? ctrlRes.control : this.lastKnownControl;
+    if (ctrl) {
+      base.emergency_stopped = ctrl.emergency_stopped;
+      base.emergency_reason = ctrl.emergency_reason;
+      base.runtime_policy = {
+        read_only: ctrl.runtime_policy.read_only,
+        temp_allowed_apps: [...ctrl.runtime_policy.temp_allowed_apps],
+      };
+    }
+    return base;
   }
 
   public readFrame(frameId?: string): { buffer: Buffer; mimeType: string } | null {
     if (!this.enabled) return null;
     try {
       const state = this.readState();
-      if (frameId && isSafeFrameId(frameId)) {
-        if (state.latest_frame?.id === frameId && fs.existsSync(this.framePath)) {
-          return {
-            buffer: fs.readFileSync(this.framePath),
-            mimeType: state.latest_frame.mime_type ?? "image/jpeg",
-          };
-        }
+      if (frameId !== undefined) {
+        if (!isSafeFrameId(frameId)) return null;
+        // Prefer immutable per-frame file to avoid torn reads against mutable latest-frame.bin
         const histFile = path.join(this.framesDir, `${frameId}.bin`);
         if (fs.existsSync(histFile)) {
           const meta = state.frame_history.find((f) => f.id === frameId);
@@ -228,6 +402,14 @@ export class TelemetryStore {
             mimeType: meta?.mime_type ?? "image/jpeg",
           };
         }
+        if (state.latest_frame?.id === frameId && fs.existsSync(this.framePath)) {
+          return {
+            buffer: fs.readFileSync(this.framePath),
+            mimeType: state.latest_frame.mime_type ?? "image/jpeg",
+          };
+        }
+        // Never silently return a different frame when an explicit frameId is missing
+        return null;
       }
       if (!fs.existsSync(this.framePath)) return null;
       return {
@@ -239,24 +421,118 @@ export class TelemetryStore {
     }
   }
 
+  private updateLocked(
+    mutator: (state: TelemetryState) => void,
+    afterWrite?: (state: TelemetryState) => void
+  ): { state: TelemetryState; written: boolean } {
+    const locked = this.withLock(() => {
+      const stRes = this.readStateFile();
+      // Fail-closed: if state.json exists but cannot be read/parsed, abort instead of overwriting
+      // with an empty state (which would wipe history and trigger cascading frame deletion).
+      if (!stRes.ok) {
+        return { state: this.readState(), written: false };
+      }
+      const ctrlRes = this.readControlFile(stRes);
+      const state = stRes.state;
+      if (ctrlRes.ok) {
+        state.emergency_stopped = ctrlRes.control.emergency_stopped;
+        state.emergency_reason = ctrlRes.control.emergency_reason;
+        state.runtime_policy = {
+          read_only: ctrlRes.control.runtime_policy.read_only,
+          temp_allowed_apps: [...ctrlRes.control.runtime_policy.temp_allowed_apps],
+        };
+      }
+      mutator(state);
+      // Preserve authoritative control.json flags inside state.json snapshot (only updateControl mutates them)
+      if (ctrlRes.ok) {
+        state.emergency_stopped = ctrlRes.control.emergency_stopped;
+        state.emergency_reason = ctrlRes.control.emergency_reason;
+        state.runtime_policy = {
+          read_only: ctrlRes.control.runtime_policy.read_only,
+          temp_allowed_apps: [...ctrlRes.control.runtime_policy.temp_allowed_apps],
+        };
+      }
+      state.version += 1;
+      state.updated_at = new Date().toISOString();
+      if (state.events.length > MAX_EVENTS) {
+        state.events = state.events.slice(-MAX_EVENTS);
+      }
+      if (state.frame_history.length > MAX_FRAME_HISTORY) {
+        state.frame_history = state.frame_history.slice(-MAX_FRAME_HISTORY);
+      }
+      try {
+        atomicWrite(this.statePath, JSON.stringify(state, null, 2));
+        this.lastKnownState = state;
+        afterWrite?.(state);
+        return { state, written: true };
+      } catch {
+        return { state, written: false };
+      }
+    });
+    if (!locked.acquired || !locked.value) {
+      return { state: this.readState(), written: false };
+    }
+    return locked.value;
+  }
+
   public update(mutator: (state: TelemetryState) => void): TelemetryState {
     if (!this.enabled) return createEmptyState();
-    const state = this.readState();
-    mutator(state);
-    state.version += 1;
-    state.updated_at = new Date().toISOString();
-    if (state.events.length > MAX_EVENTS) {
-      state.events = state.events.slice(-MAX_EVENTS);
-    }
-    if (state.frame_history.length > MAX_FRAME_HISTORY) {
-      state.frame_history = state.frame_history.slice(-MAX_FRAME_HISTORY);
-    }
-    try {
-      atomicWrite(this.statePath, JSON.stringify(state, null, 2));
-    } catch {
-      // Telemetry must never crash desktop automation
-    }
-    return state;
+    return this.updateLocked(mutator).state;
+  }
+
+  private updateControl(
+    mutator: (ctrl: ControlState) => void,
+    options?: { allowRecoverOnCorrupt?: boolean; eventMutator?: (state: TelemetryState) => void }
+  ): TelemetryState {
+    if (!this.enabled) return createEmptyState();
+    const locked = this.withLock(() => {
+      const stRes = this.readStateFile();
+      const ctrlRes = this.readControlFile(stRes);
+      if (!ctrlRes.ok && !options?.allowRecoverOnCorrupt) {
+        return this.readState();
+      }
+      const ctrl: ControlState = ctrlRes.ok
+        ? {
+            emergency_stopped: ctrlRes.control.emergency_stopped,
+            emergency_reason: ctrlRes.control.emergency_reason,
+            runtime_policy: {
+              read_only: ctrlRes.control.runtime_policy.read_only,
+              temp_allowed_apps: [...ctrlRes.control.runtime_policy.temp_allowed_apps],
+            },
+          }
+        : createEmptyControl();
+      mutator(ctrl);
+      try {
+        atomicWrite(this.controlPath, JSON.stringify(ctrl, null, 2));
+        this.lastKnownControl = ctrl;
+      } catch {
+        return this.readState();
+      }
+      if (stRes.ok) {
+        const state = stRes.state;
+        state.emergency_stopped = ctrl.emergency_stopped;
+        state.emergency_reason = ctrl.emergency_reason;
+        state.runtime_policy = {
+          read_only: ctrl.runtime_policy.read_only,
+          temp_allowed_apps: [...ctrl.runtime_policy.temp_allowed_apps],
+        };
+        options?.eventMutator?.(state);
+        state.version += 1;
+        state.updated_at = new Date().toISOString();
+        if (state.events.length > MAX_EVENTS) {
+          state.events = state.events.slice(-MAX_EVENTS);
+        }
+        try {
+          atomicWrite(this.statePath, JSON.stringify(state, null, 2));
+          this.lastKnownState = state;
+        } catch {
+          // control.json already safely persisted
+        }
+        return state;
+      }
+      return this.readState();
+    });
+    return locked.acquired && locked.value ? locked.value : this.readState();
   }
 
   public setActive(active: boolean, action: string | null = null, app?: string | null): void {
@@ -282,11 +558,11 @@ export class TelemetryStore {
         rss_mb: health.rss_mb,
         sck_circuit_open: health.sck_circuit_open,
       };
-      if (health.emergency_stopped && !s.emergency_stopped) {
-        s.emergency_stopped = true;
-        s.emergency_reason = "Triggered by Esc / mouse takeover";
-      }
     });
+
+    if (health.emergency_stopped && !this.isEmergencyStopRequested()) {
+      this.setEmergencyStop(true, "Triggered by Esc / mouse takeover");
+    }
 
     this.checkDriverHealthAnomalies(health, source);
   }
@@ -320,40 +596,54 @@ export class TelemetryStore {
   }
 
   public setEmergencyStop(stopped: boolean, reason?: string): TelemetryState {
-    return this.update((s) => {
-      s.emergency_stopped = stopped;
-      s.emergency_reason = stopped ? (reason ?? "Emergency stop active") : null;
-      if (stopped) {
-        s.active = false;
-        s.active_action = null;
+    return this.updateControl(
+      (ctrl) => {
+        ctrl.emergency_stopped = stopped;
+        ctrl.emergency_reason = stopped ? (reason ?? "Emergency stop active") : null;
+      },
+      {
+        allowRecoverOnCorrupt: true,
+        eventMutator: (s) => {
+          if (stopped) {
+            s.active = false;
+            s.active_action = null;
+          }
+          s.events.push({
+            id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            ts: new Date().toISOString(),
+            tool: stopped ? "emergency_stop" : "reset_stop",
+            mode: "system",
+            app: s.current_app,
+            summary: stopped
+              ? reason ?? "Emergency stop engaged"
+              : reason ?? "Emergency stop cleared — ready",
+            ok: true,
+          });
+        },
       }
-      s.events.push({
-        id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        ts: new Date().toISOString(),
-        tool: stopped ? "emergency_stop" : "reset_stop",
-        mode: "system",
-        app: s.current_app,
-        summary: stopped
-          ? reason ?? "Emergency stop engaged"
-          : reason ?? "Emergency stop cleared — ready",
-        ok: true,
-      });
-    });
+    );
   }
 
   public isEmergencyStopRequested(): boolean {
     if (!this.enabled) return false;
-    return this.readState().emergency_stopped;
+    const res = this.readControlFile();
+    // Fail-closed: if control file cannot be read/parsed, halt rather than unlocking automation.
+    if (!res.ok) return true;
+    return res.control.emergency_stopped;
   }
 
   public isReadOnlyMode(): boolean {
     if (!this.enabled) return false;
-    return this.readState().runtime_policy.read_only;
+    const res = this.readControlFile();
+    if (!res.ok) return this.lastKnownControl?.runtime_policy.read_only ?? true;
+    return res.control.runtime_policy.read_only;
   }
 
   public getTempAllowedApps(): string[] {
     if (!this.enabled) return [];
-    return this.readState().runtime_policy.temp_allowed_apps;
+    const res = this.readControlFile();
+    if (!res.ok) return this.lastKnownControl ? [...this.lastKnownControl.runtime_policy.temp_allowed_apps] : [];
+    return [...res.control.runtime_policy.temp_allowed_apps];
   }
 
   public updateRuntimePolicy(patch: {
@@ -361,41 +651,48 @@ export class TelemetryStore {
     add_allowed_app?: string;
     remove_allowed_app?: string;
   }): TelemetryState {
-    return this.update((s) => {
-      const notes: string[] = [];
-      if (typeof patch.read_only === "boolean" && patch.read_only !== s.runtime_policy.read_only) {
-        s.runtime_policy.read_only = patch.read_only;
-        notes.push(patch.read_only ? "Read-Only Observe Mode ENABLED" : "Read-Only Observe Mode disabled");
-      }
-      if (typeof patch.add_allowed_app === "string") {
-        const cleaned = patch.add_allowed_app.trim();
-        if (cleaned && !s.runtime_policy.temp_allowed_apps.some((a) => a.toLowerCase() === cleaned.toLowerCase())) {
-          s.runtime_policy.temp_allowed_apps.push(cleaned);
-          notes.push(`Allowlisted app: ${cleaned}`);
+    const notes: string[] = [];
+    return this.updateControl(
+      (ctrl) => {
+        if (typeof patch.read_only === "boolean" && patch.read_only !== ctrl.runtime_policy.read_only) {
+          ctrl.runtime_policy.read_only = patch.read_only;
+          notes.push(patch.read_only ? "Read-Only Observe Mode ENABLED" : "Read-Only Observe Mode disabled");
         }
-      }
-      if (typeof patch.remove_allowed_app === "string") {
-        const target = patch.remove_allowed_app.trim().toLowerCase();
-        const before = s.runtime_policy.temp_allowed_apps.length;
-        s.runtime_policy.temp_allowed_apps = s.runtime_policy.temp_allowed_apps.filter(
-          (a) => a.toLowerCase() !== target
-        );
-        if (s.runtime_policy.temp_allowed_apps.length !== before) {
-          notes.push(`Removed allowlisted app: ${patch.remove_allowed_app.trim()}`);
+        if (typeof patch.add_allowed_app === "string") {
+          const cleaned = patch.add_allowed_app.trim();
+          if (cleaned && !ctrl.runtime_policy.temp_allowed_apps.some((a) => a.toLowerCase() === cleaned.toLowerCase())) {
+            ctrl.runtime_policy.temp_allowed_apps.push(cleaned);
+            notes.push(`Allowlisted app: ${cleaned}`);
+          }
         }
+        if (typeof patch.remove_allowed_app === "string") {
+          const target = patch.remove_allowed_app.trim().toLowerCase();
+          const before = ctrl.runtime_policy.temp_allowed_apps.length;
+          ctrl.runtime_policy.temp_allowed_apps = ctrl.runtime_policy.temp_allowed_apps.filter(
+            (a) => a.toLowerCase() !== target
+          );
+          if (ctrl.runtime_policy.temp_allowed_apps.length !== before) {
+            notes.push(`Removed allowlisted app: ${patch.remove_allowed_app.trim()}`);
+          }
+        }
+      },
+      {
+        allowRecoverOnCorrupt: patch.read_only === true,
+        eventMutator: (s) => {
+          if (notes.length > 0) {
+            s.events.push({
+              id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              ts: new Date().toISOString(),
+              tool: "policy_update",
+              mode: "system",
+              app: s.current_app,
+              summary: notes.join(" · "),
+              ok: true,
+            });
+          }
+        },
       }
-      if (notes.length > 0) {
-        s.events.push({
-          id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          ts: new Date().toISOString(),
-          tool: "policy_update",
-          mode: "system",
-          app: s.current_app,
-          summary: notes.join(" · "),
-          ok: true,
-        });
-      }
-    });
+    );
   }
 
   public recordEvent(
@@ -428,7 +725,7 @@ export class TelemetryStore {
         meta: input.meta,
       });
     }
-    return this.update((s) => {
+    const updatedState = this.update((s) => {
       const ev: TelemetryEvent = {
         id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         ts: nowIso,
@@ -472,12 +769,20 @@ export class TelemetryStore {
         }
       }
       if (input.error_code === "emergency_stop") {
-        s.emergency_stopped = true;
-        s.emergency_reason = input.summary;
         s.active = false;
         s.active_action = null;
       }
     });
+    if (input.error_code === "emergency_stop") {
+      return this.updateControl(
+        (ctrl) => {
+          ctrl.emergency_stopped = true;
+          ctrl.emergency_reason = input.summary;
+        },
+        { allowRecoverOnCorrupt: true }
+      );
+    }
+    return updatedState;
   }
 
   public recordFrame(
@@ -501,21 +806,29 @@ export class TelemetryStore {
         id: frameId,
         ts: new Date().toISOString(),
       };
-      const updated = this.update((s) => {
-        s.latest_frame = frameMeta;
-        if (saveToHistory) {
-          s.frame_history.push(frameMeta);
-          if (s.frame_history.length > MAX_FRAME_HISTORY) {
-            s.frame_history = s.frame_history.slice(-MAX_FRAME_HISTORY);
+      const { written } = this.updateLocked(
+        (s) => {
+          s.latest_frame = frameMeta;
+          if (saveToHistory) {
+            s.frame_history.push(frameMeta);
+            if (s.frame_history.length > MAX_FRAME_HISTORY) {
+              s.frame_history = s.frame_history.slice(-MAX_FRAME_HISTORY);
+            }
           }
-        }
-        if (updateCurrentApp) {
-          if (meta.app) s.current_app = meta.app;
-          if (meta.window_title) s.current_window_title = meta.window_title;
-        }
-      });
-      if (saveToHistory) {
-        this.pruneOldFrameFiles(updated.frame_history);
+          if (updateCurrentApp) {
+            if (meta.app) s.current_app = meta.app;
+            if (meta.window_title) s.current_window_title = meta.window_title;
+          }
+        },
+        saveToHistory
+          ? (updated) => {
+              this.pruneOldFrameFiles(updated.frame_history);
+            }
+          : undefined
+      );
+      if (!written && saveToHistory) {
+        // Leave the written frame file or remove only this newly created frame file; never prune history
+        return null;
       }
       return frameMeta;
     } catch {
@@ -524,34 +837,76 @@ export class TelemetryStore {
   }
 
   private pruneOldFrameFiles(kept: TelemetryFrameMeta[]): void {
+    let entries: string[];
     try {
       if (!fs.existsSync(this.framesDir)) return;
-      const keepSet = new Set(kept.map((f) => `${f.id}.bin`));
-      for (const name of fs.readdirSync(this.framesDir)) {
-        if (!keepSet.has(name)) {
-          fs.rmSync(path.join(this.framesDir, name), { force: true });
-        }
-      }
+      entries = fs.readdirSync(this.framesDir);
     } catch {
-      // ignore pruning errors
+      // Fail-closed: never delete when directory inspection fails
+      return;
+    }
+    const keepSet = new Set(kept.map((f) => `${f.id}.bin`));
+    const now = Date.now();
+    for (const name of entries) {
+      // Only remove managed immutable frame files (never touch *.tmp.* or unrelated files)
+      if (!MANAGED_FRAME_FILE_RE.test(name)) continue;
+      if (keepSet.has(name)) continue;
+      const fullPath = path.join(this.framesDir, name);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile()) continue;
+        // Grace period so a concurrent writer's just-created frame isn't deleted before state commit
+        if (now - st.mtimeMs < FRAME_PRUNE_GRACE_MS) continue;
+        fs.rmSync(fullPath, { force: true });
+      } catch {
+        // ignore individual removal errors
+      }
     }
   }
 
   public clearHistory(): TelemetryState {
-    try {
-      fs.rmSync(this.framesDir, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-    return this.update((s) => {
-      s.events = [];
-      s.frame_history = s.latest_frame ? [s.latest_frame] : [];
-      s.stats = {
+    if (!this.enabled) return createEmptyState();
+    const locked = this.withLock(() => {
+      try {
+        fs.rmSync(this.framesDir, { recursive: true, force: true });
+      } catch {
+        // ignore
+      }
+      try {
+        fs.rmSync(this.framePath, { force: true });
+      } catch {
+        // ignore
+      }
+      const stRes = this.readStateFile();
+      const ctrlRes = this.readControlFile(stRes);
+      const next = stRes.ok ? stRes.state : createEmptyState();
+      next.events = [];
+      next.latest_frame = null;
+      next.frame_history = [];
+      next.stats = {
         total_ops: 0,
         background_ops: 0,
         blocked_ops: 0,
         scripts_run: 0,
       };
+      if (ctrlRes.ok) {
+        next.emergency_stopped = ctrlRes.control.emergency_stopped;
+        next.emergency_reason = ctrlRes.control.emergency_reason;
+        next.runtime_policy = {
+          read_only: ctrlRes.control.runtime_policy.read_only,
+          temp_allowed_apps: [...ctrlRes.control.runtime_policy.temp_allowed_apps],
+        };
+      }
+      next.version += 1;
+      next.updated_at = new Date().toISOString();
+      try {
+        atomicWrite(this.statePath, JSON.stringify(next, null, 2));
+        this.lastKnownState = next;
+      } catch {
+        // ignore
+      }
+      return next;
     });
+    return locked.acquired && locked.value ? locked.value : this.readState();
   }
 }

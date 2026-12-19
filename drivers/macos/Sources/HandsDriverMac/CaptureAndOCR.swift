@@ -15,12 +15,29 @@ enum CaptureAndOCR {
         let windowId: Int?
         let backend: String
         let sckTimedOut: Bool
+        let sckCircuitOpen: Bool
+    }
+
+    private static func isDisplayLockedOrOffConsole() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
+            return false
+        }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool, locked {
+            return true
+        }
+        if let onConsole = dict["kCGSSessionOnConsoleKey"] as? Bool, !onConsole {
+            return true
+        }
+        return false
     }
 
     /// Captures a window or screen using in-memory Apple ScreenCaptureKit (zero disk IO, ~5x faster),
     /// with seamless fallback to `/usr/sbin/screencapture -l` if ScreenCaptureKit cannot grab the window.
     static func captureRaw(app: String?, windowId: Int?, maxWidth: Int = 0) throws -> CapturedWindow {
         try Permissions.requireScreenRecording()
+        if isDisplayLockedOrOffConsole() {
+            throw DriverError.windowNotVisible("Display is locked or session is off-console; capture skipped.")
+        }
 
         var targetApp: String? = app
         var targetWid: Int? = windowId
@@ -29,7 +46,12 @@ enum CaptureAndOCR {
         if app != nil || windowId != nil {
             let win = try WindowManager.resolveWindow(app: app, pid: nil, windowId: windowId)
             targetApp = win.app
-            targetWid = win.window_id > 0 ? win.window_id : nil
+            if win.window_id <= 0 {
+                throw DriverError.windowNotVisible(
+                    "Application \"\(win.app)\" has no open window to capture. Call hands_focus_app(app: \"\(win.app)\") first."
+                )
+            }
+            targetWid = win.window_id
             logicalBounds = win.bounds
         } else {
             let mainBounds = CGDisplayBounds(CGMainDisplayID())
@@ -51,7 +73,8 @@ enum CaptureAndOCR {
                 )
             }
             if logicalBounds.width <= 0 || logicalBounds.height <= 0 {
-                logicalBounds = RectDTO(x: 0, y: 0, width: Double(scImage.width), height: Double(scImage.height))
+                let mainBounds = CGDisplayBounds(CGMainDisplayID())
+                logicalBounds = RectDTO(x: Double(mainBounds.origin.x), y: Double(mainBounds.origin.y), width: Double(mainBounds.size.width), height: Double(mainBounds.size.height))
             }
             return CapturedWindow(
                 cgImage: scImage,
@@ -59,27 +82,41 @@ enum CaptureAndOCR {
                 app: targetApp,
                 windowId: targetWid,
                 backend: "screencapturekit",
-                sckTimedOut: false
+                sckTimedOut: false,
+                sckCircuitOpen: false
             )
         }
 
-        // Fallback path: silent shadowless screencapture CLI
+        // Fallback path: silent shadowless screencapture CLI with 6s timeout & eager in-memory load
         let tmpPath = NSTemporaryDirectory() + "agy-hands-\(UUID().uuidString).png"
         defer { try? FileManager.default.removeItem(atPath: tmpPath) }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         if let wid = targetWid, wid > 0 {
             proc.arguments = ["-l", "\(wid)", "-x", "-o", tmpPath]
         } else {
             proc.arguments = ["-x", tmpPath]
         }
 
+        let exitSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exitSem.signal() }
         try proc.run()
-        proc.waitUntilExit()
+        if exitSem.wait(timeout: .now() + 6.0) == .timedOut {
+            proc.terminate()
+            _ = exitSem.wait(timeout: .now() + 1.0)
+            if proc.isRunning {
+                kill(proc.processIdentifier, SIGKILL)
+            }
+            throw DriverError.windowNotVisible("macOS screencapture timed out after 6s (display may be sleeping).")
+        }
 
+        // Read PNG bytes eagerly into memory BEFORE defer removes tmpPath (CGDataProvider(filename:) is lazy).
         guard proc.terminationStatus == 0,
-              let dataProvider = CGDataProvider(filename: tmpPath),
+              let pngData = try? Data(contentsOf: URL(fileURLWithPath: tmpPath)),
+              let dataProvider = CGDataProvider(data: pngData as CFData),
               let cgImage = CGImage(
                 pngDataProviderSource: dataProvider,
                 decode: nil,
@@ -98,11 +135,12 @@ enum CaptureAndOCR {
         }
 
         if logicalBounds.width <= 0 || logicalBounds.height <= 0 {
+            let mainBounds = CGDisplayBounds(CGMainDisplayID())
             logicalBounds = RectDTO(
-                x: 0,
-                y: 0,
-                width: Double(cgImage.width),
-                height: Double(cgImage.height)
+                x: Double(mainBounds.origin.x),
+                y: Double(mainBounds.origin.y),
+                width: Double(mainBounds.size.width),
+                height: Double(mainBounds.size.height)
             )
         }
 
@@ -112,45 +150,63 @@ enum CaptureAndOCR {
             app: targetApp,
             windowId: targetWid,
             backend: "screencapture",
-            sckTimedOut: sckAttempt.timedOut
+            sckTimedOut: sckAttempt.timedOut,
+            sckCircuitOpen: sckAttempt.circuitOpen
         )
     }
 
-    /// Finds the exact backingScaleFactor of the display containing a CGWindow frame
-    /// (handles multi-monitor setups with mixed Retina 2x + external 1x DPI and negative coordinates).
+    /// Thread-safe display backing scale lookup using CoreGraphics (safe from Task.detached).
     private static func backingScale(forCGRect rect: CGRect) -> CGFloat {
-        let primaryHeight = CGDisplayBounds(CGMainDisplayID()).height
-        let centerX = rect.midX
-        let cocoaCenterY = primaryHeight - rect.midY
-        let centerPt = NSPoint(x: centerX, y: cocoaCenterY)
-
-        if let hit = NSScreen.screens.first(where: { $0.frame.contains(centerPt) }) {
-            return max(1.0, hit.backingScaleFactor)
+        var displayCount: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &displayCount)
+        if displayCount > 0 {
+            var displays = [CGDirectDisplayID](repeating: 0, count: Int(displayCount))
+            if CGGetActiveDisplayList(displayCount, &displays, &displayCount) == .success {
+                let center = CGPoint(x: rect.midX, y: rect.midY)
+                let chosen = displays.first(where: { CGDisplayBounds($0).contains(center) })
+                    ?? displays.max(by: { a, b in
+                        let ia = CGDisplayBounds(a).intersection(rect)
+                        let ib = CGDisplayBounds(b).intersection(rect)
+                        return (ia.width * ia.height) < (ib.width * ib.height)
+                    })
+                if let did = chosen {
+                    let ptWidth = CGDisplayBounds(did).width
+                    if ptWidth > 0, let mode = CGDisplayCopyDisplayMode(did) {
+                        return max(1.0, CGFloat(mode.pixelWidth) / ptWidth)
+                    }
+                    if ptWidth > 0 {
+                        return max(1.0, CGFloat(CGDisplayPixelsWide(did)) / ptWidth)
+                    }
+                }
+            }
         }
-        let cocoaRect = NSRect(
-            x: rect.origin.x,
-            y: primaryHeight - (rect.origin.y + rect.size.height),
-            width: rect.size.width,
-            height: rect.size.height
-        )
-        if let overlap = NSScreen.screens.max(by: { a, b in
-            let ia = a.frame.intersection(cocoaRect)
-            let ib = b.frame.intersection(cocoaRect)
-            return (ia.width * ia.height) < (ib.width * ib.height)
-        }), !overlap.frame.intersection(cocoaRect).isEmpty {
-            return max(1.0, overlap.backingScaleFactor)
-        }
-        return max(1.0, NSScreen.screens.first?.backingScaleFactor ?? 2.0)
+        return 2.0
     }
 
     private static let sckStateLock = NSLock()
     private static var sckConsecutiveTimeouts = 0
-    private static var sckSkipUntil: Date = .distantPast
+    private static var sckBackoffSeconds: TimeInterval = 0
+    private static var sckSkipUntilUptime: TimeInterval = 0
+    private static var sckInFlight = false
 
-    private static func shouldSkipScreenCaptureKit() -> Bool {
+    private static func tryBeginSckAttempt() -> (allowed: Bool, circuitOpen: Bool) {
         sckStateLock.lock()
         defer { sckStateLock.unlock() }
-        return Date() < sckSkipUntil
+        let now = ProcessInfo.processInfo.systemUptime
+        if sckInFlight {
+            return (false, now < sckSkipUntilUptime)
+        }
+        if now < sckSkipUntilUptime {
+            return (false, true)
+        }
+        sckInFlight = true
+        return (true, false)
+    }
+
+    private static func markSckTaskFinished() {
+        sckStateLock.lock()
+        sckInFlight = false
+        sckStateLock.unlock()
     }
 
     private static func recordSckOutcome(succeeded: Bool, timedOut: Bool) {
@@ -158,24 +214,33 @@ enum CaptureAndOCR {
         defer { sckStateLock.unlock() }
         if succeeded {
             sckConsecutiveTimeouts = 0
-            sckSkipUntil = .distantPast
+            sckBackoffSeconds = 0
+            sckSkipUntilUptime = 0
         } else if timedOut {
             sckConsecutiveTimeouts += 1
             if sckConsecutiveTimeouts >= 2 {
-                // Back off briefly if ScreenCaptureKit/replayd stalls repeatedly so capture
-                // falls through to /usr/sbin/screencapture in ~250ms instead of blocking 1.8s every frame.
-                sckSkipUntil = Date().addingTimeInterval(30.0)
+                // Exponential backoff: 30s -> 60s -> 120s -> 300s (prevents overnight 60s timeout storms)
+                sckBackoffSeconds = sckBackoffSeconds <= 0 ? 30.0 : min(300.0, sckBackoffSeconds * 2.0)
+                sckSkipUntilUptime = ProcessInfo.processInfo.systemUptime + sckBackoffSeconds
             }
+        } else {
+            // Non-timeout miss (e.g. transient window lookup miss): do not latch backoff
+            sckConsecutiveTimeouts = 0
         }
     }
 
     static func isSckCircuitOpen() -> Bool {
-        shouldSkipScreenCaptureKit()
+        sckStateLock.lock()
+        defer { sckStateLock.unlock() }
+        return ProcessInfo.processInfo.systemUptime < sckSkipUntilUptime
     }
 
-    private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO, maxWidth: Int = 0) -> (image: CGImage?, timedOut: Bool) {
-        guard #available(macOS 14.0, *) else { return (nil, false) }
-        if shouldSkipScreenCaptureKit() { return (nil, true) }
+    private static func captureViaScreenCaptureKit(windowId: Int?, logicalBounds: RectDTO, maxWidth: Int = 0) -> (image: CGImage?, timedOut: Bool, circuitOpen: Bool) {
+        guard #available(macOS 14.0, *) else { return (nil, false, false) }
+        let gate = tryBeginSckAttempt()
+        if !gate.allowed {
+            return (nil, !gate.circuitOpen, gate.circuitOpen)
+        }
 
         final class Box: @unchecked Sendable {
             var image: CGImage?
@@ -184,7 +249,10 @@ enum CaptureAndOCR {
         let sem = DispatchSemaphore(value: 0)
 
         let task = Task.detached {
-            defer { sem.signal() }
+            defer {
+                markSckTaskFinished()
+                sem.signal()
+            }
             do {
                 if Task.isCancelled { return }
                 // Fast query skips desktop wallpaper/icon layers and off-Space windows first.
@@ -209,10 +277,12 @@ enum CaptureAndOCR {
                     targetWidth = max(1, Int((matchedWin.frame.width * scale).rounded()))
                     targetHeight = max(1, Int((matchedWin.frame.height * scale).rounded()))
                 } else {
-                    guard let display = content.displays.first else { return }
+                    let mainId = CGMainDisplayID()
+                    guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else { return }
                     filter = SCContentFilter(display: display, excludingWindows: [])
-                    targetWidth = max(1, display.width)
-                    targetHeight = max(1, display.height)
+                    let scale = backingScale(forCGRect: CGDisplayBounds(display.displayID))
+                    targetWidth = max(1, Int((Double(display.width) * Double(scale)).rounded()))
+                    targetHeight = max(1, Int((Double(display.height) * Double(scale)).rounded()))
                 }
 
                 // Let ScreenCaptureKit downscale directly on GPU to save ~80-90% IOSurface RAM & CPU.
@@ -221,10 +291,16 @@ enum CaptureAndOCR {
                     targetWidth = maxWidth
                     targetHeight = max(1, Int((Double(targetHeight) * ratio).rounded()))
                 }
+                // Scale proportionally into 3840x2400 so tall/5K displays are never letterboxed.
+                let capScale = min(1.0, min(3840.0 / Double(max(1, targetWidth)), 2400.0 / Double(max(1, targetHeight))))
+                if capScale < 1.0 {
+                    targetWidth = max(1, Int((Double(targetWidth) * capScale).rounded()))
+                    targetHeight = max(1, Int((Double(targetHeight) * capScale).rounded()))
+                }
 
                 let cfg = SCStreamConfiguration()
-                cfg.width = min(targetWidth, 3840)
-                cfg.height = min(targetHeight, 2400)
+                cfg.width = targetWidth
+                cfg.height = targetHeight
                 cfg.pixelFormat = kCVPixelFormatType_32BGRA
                 cfg.queueDepth = 1
                 cfg.showsCursor = false
@@ -244,10 +320,10 @@ enum CaptureAndOCR {
         if waitResult == .timedOut {
             task.cancel()
             recordSckOutcome(succeeded: false, timedOut: true)
-            return (nil, true)
+            return (nil, true, false)
         }
         recordSckOutcome(succeeded: box.image != nil, timedOut: false)
-        return (box.image, false)
+        return (box.image, false, false)
     }
 
     private static func encodeImage(_ image: CGImage, isJpeg: Bool, quality: Double = 0.80) -> Data? {
@@ -312,7 +388,8 @@ enum CaptureAndOCR {
                 window_id: cap.windowId,
                 marks: marks,
                 capture_backend: cap.backend,
-                sck_timed_out: cap.sckTimedOut
+                sck_timed_out: cap.sckTimedOut,
+                sck_circuit_open: cap.sckCircuitOpen
             )
         }
     }
@@ -329,7 +406,8 @@ enum CaptureAndOCR {
             window_id: cap.windowId,
             lines: lines,
             capture_backend: cap.backend,
-            sck_timed_out: cap.sckTimedOut
+            sck_timed_out: cap.sckTimedOut,
+            sck_circuit_open: cap.sckCircuitOpen
         )
     }
 
@@ -366,9 +444,12 @@ enum CaptureAndOCR {
             ))
         }
 
+        // Bucket y coordinates by 8px to satisfy strict weak ordering (prevents Swift sort traps).
         lines.sort { a, b in
-            if abs(a.bounds.y - b.bounds.y) > 8 {
-                return a.bounds.y < b.bounds.y
+            let ay = Int((a.bounds.y / 8.0).rounded())
+            let by = Int((b.bounds.y / 8.0).rounded())
+            if ay != by {
+                return ay < by
             }
             return a.bounds.x < b.bounds.x
         }

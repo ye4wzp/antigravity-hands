@@ -621,4 +621,101 @@ describe("HandsScriptRunner (Codex-style persistent JS sandbox)", () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("avoids unhandledRejection on timeout, serializes cyclic/BigInt/Date outputs safely, and emits 0 script_arg_coerced for official object overloads", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-script-hard-"));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const telemetry = new TelemetryStore({
+        dir: tmpDir,
+        auditDir: path.join(tmpDir, "logs"),
+        enabled: true,
+      });
+      const seenWaitApps: Array<string | undefined> = [];
+      const driver: IDriverClient = {
+        async call<T = unknown>(method: string, params?: Record<string, unknown>): Promise<T> {
+          if (method === "health") {
+            return {
+              driver: "macos-swift",
+              version: "0.8.2",
+              os: "darwin",
+              arch: "arm64",
+              os_version: "15.8.2",
+              permissions: { accessibility: true, screen_recording: true },
+              capabilities: ["background_pid_input"],
+              emergency_stopped: false,
+            } as T;
+          }
+          if (method === "ax_snapshot") {
+            seenWaitApps.push(typeof params?.app === "string" ? params.app : undefined);
+            return {
+              app: String(params?.app ?? "Notes"),
+              pid: 1,
+              window_id: 42,
+              window_title: "Doc",
+              nodes: [
+                {
+                  ref: "@e1",
+                  role: "AXButton",
+                  label: "Done",
+                  value: null,
+                  enabled: true,
+                  focused: false,
+                  is_secure: false,
+                  bounds: { x: 0, y: 0, width: 40, height: 20 },
+                  actions: ["AXPress"],
+                  path: [0],
+                },
+              ],
+              truncated: false,
+            } as T;
+          }
+          return { ok: true, delivery: "background_pid", app: "Notes", pid: 1, window_id: 42, is_frontmost: true } as T;
+        },
+        async close() {},
+      };
+      const safety = new SafetyPolicyEngine();
+      const engine = new HandsEngine(driver, new SnapshotStore(), safety, telemetry);
+      const runner = new HandsScriptRunner(driver, engine, safety, telemetry);
+
+      // 1. Timeout aborts wait cleanly without unhandledRejection
+      const timedOut = await runner.run({
+        show_hud: false,
+        timeout_ms: 80,
+        code: `await hands.wait(5000); return "late";`,
+      });
+      assert.equal(timedOut.ok, false);
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
+
+      // 2. Cyclic object, BigInt, Date return serialization & target inheritance + 0 coercion warnings
+      const ok = await runner.run({
+        show_hud: false,
+        code: `
+          await hands.observe({ app: "Notes", mode: "ax" });
+          await hands.waitFor({ label: "Done", timeout_ms: 500 });
+          await hands.type({ text: "hello", app: "Notes", window_id: 42 });
+          await hands.key({ key: "enter", app: "Notes", window_id: 42 });
+          await hands.scroll({ x: 100, y: 100, delta_y: -120, app: "Notes", window_id: 42 });
+          const obj = { count: 42n, when: new Date("2026-01-01T00:00:00.000Z") };
+          obj.self = obj;
+          log(obj);
+          return obj;
+        `,
+      });
+      assert.equal(ok.ok, true, ok.error?.message);
+      const formatted = formatScriptResultCompact(ok);
+      assert.match(formatted, /"count":\s*"42"/);
+      assert.match(formatted, /2026-01-01T00:00:00\.000Z/);
+      assert.match(formatted, /\[Circular\]/);
+      assert.ok(seenWaitApps.length >= 2 && seenWaitApps[1] === "Notes", "waitFor must inherit active app");
+      const summary = telemetry.audit.summarize({ hours: 1 });
+      assert.equal(summary.anomaly_counts.script_arg_coerced ?? 0, 0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

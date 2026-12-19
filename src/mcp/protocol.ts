@@ -27,6 +27,9 @@ export type RpcHandler = (
  * and LSP-style Content-Length framing on input. Always writes single-line
  * newline-delimited JSON per MCP stdio specification.
  */
+const MAX_BUFFER_BYTES = 32 * 1024 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
+
 export class McpStdioTransport {
   private buffer = Buffer.alloc(0);
   private inFlight = new Set<Promise<void>>();
@@ -47,6 +50,15 @@ export class McpStdioTransport {
   public start(): void {
     this.input.on("data", (chunk: Buffer | string) => {
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      if (this.buffer.length + buf.length > MAX_BUFFER_BYTES) {
+        this.buffer = Buffer.alloc(0);
+        this.send({
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: "Request exceeds maximum buffer size" },
+        });
+        return;
+      }
       this.buffer = Buffer.concat([this.buffer, buf]);
       this.drainBuffer();
     });
@@ -59,9 +71,11 @@ export class McpStdioTransport {
   }
 
   private enqueue(raw: string): void {
-    const task = this.processRawMessage(raw).finally(() => {
-      this.inFlight.delete(task);
-    });
+    const task = this.processRawMessage(raw)
+      .catch(() => undefined)
+      .finally(() => {
+        this.inFlight.delete(task);
+      });
     this.inFlight.add(task);
   }
 
@@ -82,25 +96,41 @@ export class McpStdioTransport {
       }
       if (this.buffer.length === 0) return;
 
-      if (
-        this.buffer.subarray(0, 15).toString("ascii").toLowerCase() ===
-        "content-length:"
-      ) {
+      const firstByte = this.buffer[0];
+      const looksLikeHeader = firstByte !== 0x7b && firstByte !== 0x5b;
+      if (looksLikeHeader) {
         const headerEnd = this.buffer.indexOf("\r\n\r\n");
-        if (headerEnd === -1) return;
-        const headerText = this.buffer.subarray(0, headerEnd).toString("ascii");
-        const match = /content-length:\s*(\d+)/i.exec(headerText);
-        if (!match) {
-          this.buffer = this.buffer.subarray(headerEnd + 4);
-          continue;
+        if (headerEnd !== -1 && headerEnd <= MAX_HEADER_BYTES) {
+          const headerText = this.buffer.subarray(0, headerEnd).toString("ascii");
+          if (/^content-(length|type):/im.test(headerText)) {
+            const match = /^content-length:\s*(\d+)\s*$/im.exec(headerText);
+            if (!match) {
+              this.buffer = this.buffer.subarray(headerEnd + 4);
+              continue;
+            }
+            const length = Number.parseInt(match[1]!, 10);
+            if (!Number.isFinite(length) || length < 0 || length > MAX_BUFFER_BYTES) {
+              this.buffer = Buffer.alloc(0);
+              this.send({
+                jsonrpc: "2.0",
+                id: null,
+                error: { code: -32600, message: "Invalid Content-Length" },
+              });
+              return;
+            }
+            const bodyStart = headerEnd + 4;
+            if (this.buffer.length < bodyStart + length) return;
+            const body = this.buffer.subarray(bodyStart, bodyStart + length).toString("utf8");
+            this.buffer = this.buffer.subarray(bodyStart + length);
+            this.enqueue(body);
+            continue;
+          }
+        } else if (
+          this.buffer.length <= MAX_HEADER_BYTES &&
+          /^content-(length|type):/i.test(this.buffer.subarray(0, Math.min(32, this.buffer.length)).toString("ascii"))
+        ) {
+          return;
         }
-        const length = Number.parseInt(match[1]!, 10);
-        const bodyStart = headerEnd + 4;
-        if (this.buffer.length < bodyStart + length) return;
-        const body = this.buffer.subarray(bodyStart, bodyStart + length).toString("utf8");
-        this.buffer = this.buffer.subarray(bodyStart + length);
-        this.enqueue(body);
-        continue;
       }
 
       const newlineIdx = this.buffer.indexOf(0x0a);
@@ -114,9 +144,9 @@ export class McpStdioTransport {
   }
 
   private async processRawMessage(raw: string): Promise<void> {
-    let req: JsonRpcRequest;
+    let parsed: unknown;
     try {
-      req = JSON.parse(raw) as JsonRpcRequest;
+      parsed = JSON.parse(raw);
     } catch {
       this.send({
         jsonrpc: "2.0",
@@ -125,6 +155,15 @@ export class McpStdioTransport {
       });
       return;
     }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      this.send({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32600, message: "Invalid Request" },
+      });
+      return;
+    }
+    const req = parsed as JsonRpcRequest;
 
     const isNotification = req.id === undefined;
     try {

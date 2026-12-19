@@ -17,6 +17,7 @@ export function getReleaseAssetSpec(
   arch: string = process.arch
 ): DriverAssetSpec | null {
   if (platform === "darwin") {
+    if (arch !== "x64" && arch !== "arm64") return null;
     const assetName =
       arch === "x64"
         ? "antigravity-hands-driver-macos-x64"
@@ -24,6 +25,7 @@ export function getReleaseAssetSpec(
     return { assetName, binaryName: "antigravity-hands-driver-macos" };
   }
   if (platform === "win32") {
+    if (arch !== "x64") return null;
     return {
       assetName: "antigravity-hands-driver-windows.exe",
       binaryName: "antigravity-hands-driver-windows.exe",
@@ -69,29 +71,54 @@ export function verifyBufferSha256(
   }
 }
 
-export function installExecutableFile(sourceBuffer: Buffer, destPath: string): void {
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
-  // Unlink existing file first so macOS Apple Silicon gets a fresh inode (prevents cached-signature SIGKILL)
-  fs.rmSync(destPath, { force: true });
-  const tmpPath = `${destPath}.tmp-${process.pid}`;
-  fs.writeFileSync(tmpPath, sourceBuffer);
-  if (process.platform !== "win32") {
-    fs.chmodSync(tmpPath, 0o755);
-  }
-  fs.renameSync(tmpPath, destPath);
+const MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024;
 
-  if (process.platform === "darwin") {
+export function installExecutableFile(sourceBuffer: Buffer, destPath: string): void {
+  fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${destPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmpPath, sourceBuffer, { mode: process.platform === "win32" ? 0o600 : 0o755 });
+    if (process.platform !== "win32") {
+      fs.chmodSync(tmpPath, 0o755);
+    }
+    if (process.platform === "darwin") {
+      try {
+        execFileSync("/usr/bin/codesign", ["--force", "--sign", "-", tmpPath], {
+          stdio: "ignore",
+        });
+      } catch {
+        // Best effort: Xcode CLT may not be installed on pure user Macs
+      }
+    }
+    // Atomic rename creates a fresh directory entry/inode on POSIX without deleting destPath first
+    fs.renameSync(tmpPath, destPath);
+  } finally {
     try {
-      execFileSync("codesign", ["--force", "--sign", "-", destPath], {
-        stdio: "ignore",
-      });
+      if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
     } catch {
-      // Best effort: Xcode CLT may not be installed on pure user Macs
+      // ignore
     }
   }
 }
 
-async function fetchUrlBuffer(url: string): Promise<Buffer> {
+function assertSafeHttpsUrl(rawUrl: string): string {
+  if (!rawUrl || rawUrl.startsWith("-")) {
+    throw new Error(`Invalid release download URL: ${rawUrl}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Malformed release download URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new Error(`Release download URL must use https:// (got ${parsed.protocol})`);
+  }
+  return parsed.toString();
+}
+
+async function fetchUrlBuffer(rawUrl: string): Promise<Buffer> {
+  const url = assertSafeHttpsUrl(rawUrl);
   try {
     const res = await fetch(url, {
       redirect: "follow",
@@ -100,15 +127,40 @@ async function fetchUrlBuffer(url: string): Promise<Buffer> {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} for ${url}`);
     }
-    return Buffer.from(await res.arrayBuffer());
+    if (res.url && !res.url.startsWith("https://")) {
+      throw new Error(`Refused non-HTTPS redirect to ${res.url}`);
+    }
+    const contentLen = Number.parseInt(res.headers.get("content-length") ?? "0", 10);
+    if (Number.isFinite(contentLen) && contentLen > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`Response exceeds ${MAX_DOWNLOAD_BYTES} bytes for ${url}`);
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > MAX_DOWNLOAD_BYTES) {
+      throw new Error(`Downloaded payload exceeds ${MAX_DOWNLOAD_BYTES} bytes for ${url}`);
+    }
+    return buf;
   } catch (fetchErr) {
     // Fallback to system `curl`, which natively honors HTTPS_PROXY / ALL_PROXY / macOS system proxy
     return new Promise<Buffer>((resolve, reject) => {
       const curlBin = process.platform === "win32" ? "curl.exe" : "curl";
       execFile(
         curlBin,
-        ["-fsSL", "--connect-timeout", "15", "--max-time", "120", url],
-        { encoding: "buffer", maxBuffer: 250 * 1024 * 1024 },
+        [
+          "-fsSL",
+          "--proto",
+          "=https",
+          "--proto-redir",
+          "=https",
+          "--max-filesize",
+          String(MAX_DOWNLOAD_BYTES),
+          "--connect-timeout",
+          "15",
+          "--max-time",
+          "120",
+          "--",
+          url,
+        ],
+        { encoding: "buffer", maxBuffer: MAX_DOWNLOAD_BYTES },
         (curlErr, stdout) => {
           if (curlErr || !stdout || stdout.length === 0) {
             const msg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
@@ -151,7 +203,7 @@ export async function downloadPrebuiltDriver(options?: {
     return {
       binaryPath: destPath,
       downloaded: false,
-      verifiedSha256: true,
+      verifiedSha256: false,
       assetName: spec.assetName,
     };
   }

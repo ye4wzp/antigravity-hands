@@ -11,7 +11,7 @@
     <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License" /></a>
   </p>
   <p>
-    <strong>English</strong> · <a href="./README_ZH.md">简体中文</a> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./docs/ARCHITECTURE.md">Architecture</a>
+    <strong>English</strong> · <a href="./README_ZH.md">简体中文</a> · <a href="./CHANGELOG.md">Changelog</a> · <a href="./docs/ARCHITECTURE.md">Architecture</a> · <a href="./SECURITY.md">Security</a>
   </p>
 </div>
 
@@ -85,7 +85,7 @@ When installed in **Antigravity Desktop App**, `antigravity-hands` registers a n
 - **Live Safety Cockpit &amp; Per-Window `Watch`**: Toggle **Read-Only Observe Mode** (enforced across all tools &amp; batch steps), lock **App Scope**, or click **`Watch`** on any window in the Windows tab to stream it live without bringing it to the foreground
 - **One-Click Emergency Stop / Resume**: Signals active drivers (`SIGUSR1`) and halts running `hands_script` loops in `<1ms`
 
-You can also launch the Live Console standalone in any browser:
+You can also launch the Live Console standalone in any browser (an ephemeral CSPRNG token is auto-generated and printed in the URL unless `ANTIGRAVITY_SIDECAR_UI_TOKEN` is set; every `/api/*` endpoint requires it):
 
 ```bash
 npx -y antigravity-hands sidecar --port 48120
@@ -137,7 +137,7 @@ Press **`Esc`** (or move your mouse sharply away, or click **Stop · Esc** in Li
 | `hands_scroll` / `hands_drag` | Scroll (with native `repeat`) and smooth mouse drag |
 | `hands_wait_for` | Poll live AX tree or native OCR until target appears |
 | `hands_batch` | Linear multi-step batching with auto HUD glow and optional `final_observe: true` |
-| `hands_status` | Compact health, permissions, capabilities, and emergency-stop check/reset |
+| `hands_status` | Compact health, permissions, capabilities, emergency-stop check/reset, and recent runtime anomaly diagnostics |
 
 ---
 
@@ -146,8 +146,8 @@ Press **`Esc`** (or move your mouse sharply away, or click **Stop · Esc** in Li
 | Platform | Prebuilt Binary | Driver Implementation |
 | :--- | :--- | :--- |
 | **macOS** (Apple Silicon & Intel) | `macos-arm64` · `macos-x64` | `drivers/macos` (Swift) — In-memory `ScreenCaptureKit` with multi-monitor mixed-DPI scaling, batched AX IPC + background `AXPress`/`AXSetValue`, bilingual app matching, Vision CJK OCR, SoM badges, lossless clipboard, smart un-minimize, blank-frame guard, native `repeat`, monitor-aware glow HUD + click pulse, `Esc`/mouse-yield, `SIGUSR1` Stop hook |
-| **Windows** (x64) | `windows.exe` | `drivers/windows` (C# .NET 8, compressed single-file) — UIA tree + background `Invoke`/`Value`, `PrintWindow` + SoM badges, WinRT OCR, `SendInput` + native `repeat` + lossless clipboard, `WDA_EXCLUDEFROMCAPTURE` glow HUD, `WH_KEYBOARD_LL` `Esc` hook |
-| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux` (Rust) — X11 (`wmctrl`/`xdotool`/`xclip`/`import`) + Wayland (`hyprctl`/`swaymsg`/`wtype`/`ydotool`/`wl-copy`/`grim` with PNG bounds) + optional AT-SPI2 AX bridge + `tesseract` CJK/EN OCR |
+| **Windows** (x64) | `windows.exe` | `drivers/windows` (C# .NET 8, self-contained compressed single-file, `PerMonitorV2`, `IncludeNativeLibrariesForSelfExtract`) — UIA tree + background `Invoke`/`Value`, `PrintWindow` + SoM badges, WinRT OCR, `SendInput` + native `repeat` + lossless clipboard, `WDA_EXCLUDEFROMCAPTURE` glow HUD, on-demand `WH_KEYBOARD_LL` `Esc` hook (ignores injected keys) |
+| **Linux** (X11 / Wayland x64) | `linux-x64` | `drivers/linux` (Rust) — X11 (`wmctrl`/`xdotool`/`xclip`/`import`) + Wayland (`hyprctl`/`swaymsg` integer-ID focus, `wtype`/`ydotool`, `wl-copy`, `grim` with PNG bounds) + optional AT-SPI2 AX snapshot bridge (coordinate click) + `tesseract` CJK/EN OCR + `SIGUSR1` Stop hook |
 
 ---
 
@@ -157,7 +157,10 @@ Press **`Esc`** (or move your mouse sharply away, or click **Stop · Esc** in Li
 - **Password & Secure Fields**: Always refuses reading/typing into `AXSecureTextField` / `PasswordBox` and redacts values in snapshots.
 - **Credential Manager Blocklist**: Blocks `1Password`, `Keychain Access`, `Bitwarden`, `KeePassXC` by default.
 - **Destructive Action Gate**: Blocks Send / Delete / Empty Trash / Pay / Submit actions (English & Chinese) unless explicitly confirmed (`allow_destructive: true`).
-- **Instant Human Takeover**: On-demand `Esc` listener & mouse-takeover yield (`0.0%` idle CPU), Live Console one-click Stop, and `<1ms` `SIGUSR1` Stop hook cleanup.
+- **Instant Human Takeover**: On-demand `Esc` listener & mouse-takeover yield (`0.0%` idle CPU), Live Console one-click Stop, and `<1ms` `SIGUSR1` Stop hook cleanup using private `0700` PID files (`~/.gemini/antigravity-hands/run/`).
+- **Hardened Loopback Sidecar**: Binds exclusively to `127.0.0.1`, enforces constant-time bearer token auth (`X-Sidecar-Token` or `?token=`) on all `/api/*` routes, validates `Host`/`Origin`/`Content-Type`, and applies `SafetyPolicyEngine` on capture, live watch, and focus endpoints.
+- **Runtime Audit & Diagnostics**: Privacy-safe local JSONL audit logs (7-day retention, 8 anomaly classes) inspectable via `npx -y antigravity-hands report` or `doctor --report`.
+- **Trust Boundary**: See [SECURITY.md](./SECURITY.md) for the `hands_script` `node:vm` threat model and vulnerability disclosure instructions.
 
 ---
 
@@ -169,12 +172,12 @@ cd antigravity-hands
 
 npm install
 npm run build:all          # Builds TypeScript core + signed macOS Swift driver
-npm test                   # Runs 31 unit, sandbox, sidecar & MCP protocol tests
+npm test                   # Runs unit, sandbox, sidecar, persistence & MCP protocol tests
 node dist/cli.js install
 node dist/cli.js doctor
 ```
 
 ## Documentation & License
 
-- [Architecture Guide](./docs/ARCHITECTURE.md) · [Native Driver Protocol (v1.0)](./docs/DRIVER_PROTOCOL.md) · [Contributing Guide](./CONTRIBUTING.md)
+- [Architecture Guide](./docs/ARCHITECTURE.md) · [Native Driver Protocol (v1.0)](./docs/DRIVER_PROTOCOL.md) · [Security Policy](./SECURITY.md) · [Contributing Guide](./CONTRIBUTING.md)
 - Licensed under [MIT](./LICENSE)

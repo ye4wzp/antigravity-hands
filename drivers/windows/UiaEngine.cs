@@ -28,6 +28,11 @@ internal static class UiaEngine
         if (root is null)
             throw new DriverException("window_not_found", "Could not attach UIAutomation to target window.", retryable: true);
 
+        int clampedDepth = Math.Clamp(maxDepth, 1, 64);
+        int clampedNodes = Math.Clamp(maxNodes, 1, 2000);
+        const int maxVisited = 10_000;
+        int visited = 0;
+
         var nodes = new List<AxNodeDto>();
         bool truncated = false;
         int refIdx = 0;
@@ -35,18 +40,21 @@ internal static class UiaEngine
 
         void Walk(AutomationElement el, int depth, List<int> path)
         {
-            if (nodes.Count >= maxNodes)
+            if (nodes.Count >= clampedNodes || ++visited > maxVisited)
             {
                 truncated = true;
                 return;
             }
-            if (depth > maxDepth) return;
+            if (depth > clampedDepth) return;
 
             try
             {
                 var current = el.Current;
                 var rect = current.BoundingRectangle;
-                bool hasGeom = !rect.IsEmpty && rect.Width > 1 && rect.Height > 1 && !double.IsInfinity(rect.X);
+                bool hasGeom = !rect.IsEmpty
+                    && double.IsFinite(rect.X) && double.IsFinite(rect.Y)
+                    && double.IsFinite(rect.Width) && double.IsFinite(rect.Height)
+                    && rect.Width > 1 && rect.Height > 1;
                 bool isSecure = current.IsPassword;
                 var ctrlType = current.ControlType;
                 string role = ctrlType.ProgrammaticName.Replace("ControlType.", "");
@@ -89,7 +97,7 @@ internal static class UiaEngine
                 var child = walker.GetFirstChild(el);
                 while (child is not null)
                 {
-                    if (nodes.Count >= maxNodes)
+                    if (nodes.Count >= clampedNodes || visited >= maxVisited)
                     {
                         truncated = true;
                         break;
@@ -128,49 +136,58 @@ internal static class UiaEngine
         if (current is null)
             throw new DriverException("window_not_found", "Could not resolve UIA root window.", retryable: true);
 
-        var walker = TreeWalker.ControlViewWalker;
-        foreach (var step in path)
+        try
         {
-            var child = walker.GetFirstChild(current);
-            for (int i = 0; i < step && child is not null; i++)
+            var walker = TreeWalker.ControlViewWalker;
+            foreach (var step in path)
             {
-                child = walker.GetNextSibling(child);
+                if (step < 0)
+                    throw new DriverException("element_not_found", "UIA element path contains negative index.", retryable: true);
+                var child = walker.GetFirstChild(current);
+                for (int i = 0; i < step && child is not null; i++)
+                {
+                    child = walker.GetNextSibling(child);
+                }
+                if (child is null)
+                    throw new DriverException("element_not_found", "UIA element path is stale.", retryable: true);
+                current = child;
             }
-            if (child is null)
-                throw new DriverException("element_not_found", "UIA element path is stale.", retryable: true);
-            current = child;
+
+            if (current.Current.IsPassword)
+                throw new DriverException("secure_field_refused", "Refused UIA action on password field.");
+
+            switch (action)
+            {
+                case "press":
+                case "invoke":
+                    if (current.TryGetCurrentPattern(InvokePattern.Pattern, out var invObj) && invObj is InvokePattern inv)
+                    {
+                        inv.Invoke();
+                        return new { ok = true, detail = "uia_invoke" };
+                    }
+                    throw new DriverException("element_not_found", "Element does not support UIA InvokePattern.", retryable: true);
+
+                case "set_value":
+                    if (value is null)
+                        throw new DriverException("internal_error", "Missing value for set_value.");
+                    if (current.TryGetCurrentPattern(ValuePattern.Pattern, out var valObj) && valObj is ValuePattern vp && !vp.Current.IsReadOnly)
+                    {
+                        vp.SetValue(value);
+                        return new { ok = true, detail = "uia_set_value" };
+                    }
+                    throw new DriverException("element_not_found", "Element does not support writable UIA ValuePattern.", retryable: true);
+
+                case "focus":
+                    current.SetFocus();
+                    return new { ok = true, detail = "uia_focus" };
+
+                default:
+                    throw new DriverException("unsupported", $"Unsupported UIA action: {action}");
+            }
         }
-
-        if (current.Current.IsPassword)
-            throw new DriverException("secure_field_refused", "Refused UIA action on password field.");
-
-        switch (action)
+        catch (ElementNotAvailableException)
         {
-            case "press":
-            case "invoke":
-                if (current.TryGetCurrentPattern(InvokePattern.Pattern, out var invObj) && invObj is InvokePattern inv)
-                {
-                    inv.Invoke();
-                    return new { ok = true, detail = "uia_invoke" };
-                }
-                throw new DriverException("element_not_found", "Element does not support UIA InvokePattern.", retryable: true);
-
-            case "set_value":
-                if (value is null)
-                    throw new DriverException("internal_error", "Missing value for set_value.");
-                if (current.TryGetCurrentPattern(ValuePattern.Pattern, out var valObj) && valObj is ValuePattern vp && !vp.Current.IsReadOnly)
-                {
-                    vp.SetValue(value);
-                    return new { ok = true, detail = "uia_set_value" };
-                }
-                throw new DriverException("element_not_found", "Element does not support writable UIA ValuePattern.", retryable: true);
-
-            case "focus":
-                current.SetFocus();
-                return new { ok = true, detail = "uia_focus" };
-
-            default:
-                throw new DriverException("unsupported", $"Unsupported UIA action: {action}");
+            throw new DriverException("element_not_found", "UIA element vanished during action.", retryable: true);
         }
     }
 }

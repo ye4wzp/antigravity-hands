@@ -42,15 +42,19 @@ internal sealed class WinHudController
     private IntPtr _kbHook = IntPtr.Zero;
     private Win32Native.LowLevelKeyboardProc? _kbProc;
     private readonly ManualResetEventSlim _ready = new(false);
+    private readonly object _startLock = new();
 
     private WinHudController() { }
 
     public void Start()
     {
-        if (_uiThread is not null) return;
-        _uiThread = new Thread(RunUiLoop) { IsBackground = true };
-        _uiThread.SetApartmentState(ApartmentState.STA);
-        _uiThread.Start();
+        lock (_startLock)
+        {
+            if (_uiThread is not null) return;
+            _uiThread = new Thread(RunUiLoop) { IsBackground = true };
+            _uiThread.SetApartmentState(ApartmentState.STA);
+            _uiThread.Start();
+        }
         _ready.Wait(3000);
     }
 
@@ -101,21 +105,47 @@ internal sealed class WinHudController
         _pillForm.Controls.Add(_pillLabel);
 
         _kbProc = KeyboardHookCallback;
-        _kbHook = Win32Native.SetWindowsHookEx(Win32Native.WH_KEYBOARD_LL, _kbProc, IntPtr.Zero, 0);
 
         _ready.Set();
         System.Windows.Forms.Application.Run();
     }
 
+    private void InstallKeyboardHook()
+    {
+        if (_kbHook == IntPtr.Zero && _kbProc is not null)
+        {
+            _kbHook = Win32Native.SetWindowsHookEx(Win32Native.WH_KEYBOARD_LL, _kbProc, IntPtr.Zero, 0);
+        }
+    }
+
+    private void UninstallKeyboardHook()
+    {
+        if (_kbHook != IntPtr.Zero)
+        {
+            Win32Native.UnhookWindowsHookEx(_kbHook);
+            _kbHook = IntPtr.Zero;
+        }
+    }
+
     private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && wParam == (IntPtr)Win32Native.WM_KEYDOWN)
+        if (nCode >= 0 && wParam == (IntPtr)Win32Native.WM_KEYDOWN && WindowsBackend.IsHudVisible && !WindowsBackend.IsEmergencyStopped)
         {
-            int vkCode = Marshal.ReadInt32(lParam);
-            if (vkCode == Win32Native.VK_ESCAPE)
+            int vkCode = Marshal.ReadInt32(lParam, 0);
+            int flags = Marshal.ReadInt32(lParam, 8);
+            bool injected = (flags & (Win32Native.LLKHF_INJECTED | Win32Native.LLKHF_LOWER_IL_INJECTED)) != 0;
+            if (vkCode == Win32Native.VK_ESCAPE && !injected)
             {
-                WindowsBackend.TriggerStop();
-                Hide();
+                // Flip the volatile flag immediately; run SendInput/unhook/hide asynchronously off the LL hook callback
+                WindowsBackend.MarkEmergencyStopped();
+                InvokeUi(() =>
+                {
+                    UninstallKeyboardHook();
+                    WindowsBackend.ReleaseAllModifiers();
+                    WindowsBackend.SetHudVisible(false);
+                    _glowForm?.Hide();
+                    _pillForm?.Hide();
+                });
             }
         }
         return Win32Native.CallNextHookEx(_kbHook, nCode, wParam, lParam);
@@ -127,6 +157,11 @@ internal sealed class WinHudController
         WindowsBackend.SetHudVisible(true);
         InvokeUi(() =>
         {
+            if (state != "stopped" && !WindowsBackend.IsEmergencyStopped)
+                InstallKeyboardHook();
+            else
+                UninstallKeyboardHook();
+
             if (_pillForm is not null && _pillLabel is not null)
             {
                 var screen = System.Windows.Forms.Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
@@ -164,6 +199,7 @@ internal sealed class WinHudController
         WindowsBackend.SetHudVisible(false);
         InvokeUi(() =>
         {
+            UninstallKeyboardHook();
             _glowForm?.Hide();
             _pillForm?.Hide();
         });
@@ -173,11 +209,7 @@ internal sealed class WinHudController
     {
         InvokeUi(() =>
         {
-            if (_kbHook != IntPtr.Zero)
-            {
-                Win32Native.UnhookWindowsHookEx(_kbHook);
-                _kbHook = IntPtr.Zero;
-            }
+            UninstallKeyboardHook();
             _glowForm?.Close();
             _pillForm?.Close();
             System.Windows.Forms.Application.ExitThread();
