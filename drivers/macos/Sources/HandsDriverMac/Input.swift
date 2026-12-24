@@ -394,27 +394,27 @@ enum InputEngine {
             }
 
             let src = cleanEventSource()
-            for char in normalizedText {
-                try SafetyGuard.shared.checkNotStopped()
-                if char == "\n" || char == "\r" {
-                    postKey(36, flags: [], keyDown: true, targetPid: bg.pid, source: src)
-                    Thread.sleep(forTimeInterval: 0.008)
-                    postKey(36, flags: [], keyDown: false, targetPid: bg.pid, source: src)
-                    Thread.sleep(forTimeInterval: 0.006)
-                    continue
-                }
-                if char == "\t" {
-                    postKey(48, flags: [], keyDown: true, targetPid: bg.pid, source: src)
-                    Thread.sleep(forTimeInterval: 0.008)
-                    postKey(48, flags: [], keyDown: false, targetPid: bg.pid, source: src)
-                    Thread.sleep(forTimeInterval: 0.006)
-                    continue
-                }
-                let units = Array(String(char).utf16)
+            let maxChunkUnits = 16
+            var pendingUnits: [UniChar] = []
+            pendingUnits.reserveCapacity(maxChunkUnits + 4)
+
+            func flushPendingUnits() throws {
+                guard !pendingUnits.isEmpty else { return }
                 var offset = 0
-                while offset < units.count {
-                    let endIdx = min(units.count, offset + 20)
-                    let chunk = Array(units[offset..<endIdx])
+                while offset < pendingUnits.count {
+                    try SafetyGuard.shared.checkNotStopped()
+                    var endIdx = min(pendingUnits.count, offset + maxChunkUnits)
+                    // Never split a UTF-16 surrogate pair across two CGEvents
+                    if endIdx < pendingUnits.count {
+                        let lastUnit = pendingUnits[endIdx - 1]
+                        if lastUnit >= 0xD800 && lastUnit <= 0xDBFF {
+                            endIdx -= 1
+                        }
+                    }
+                    if endIdx <= offset {
+                        endIdx = min(pendingUnits.count, offset + 2)
+                    }
+                    let chunk = Array(pendingUnits[offset..<endIdx])
                     offset = endIdx
                     if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
                        let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
@@ -427,12 +427,39 @@ enum InputEngine {
                             up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
                         }
                         down.postToPid(bg.pid)
-                        Thread.sleep(forTimeInterval: 0.005)
+                        Thread.sleep(forTimeInterval: 0.004)
                         up.postToPid(bg.pid)
                     }
+                    Thread.sleep(forTimeInterval: 0.007)
                 }
-                Thread.sleep(forTimeInterval: 0.007)
+                pendingUnits.removeAll(keepingCapacity: true)
             }
+
+            for char in normalizedText {
+                try SafetyGuard.shared.checkNotStopped()
+                if char == "\n" || char == "\r" {
+                    try flushPendingUnits()
+                    postKey(36, flags: [], keyDown: true, targetPid: bg.pid, source: src)
+                    Thread.sleep(forTimeInterval: 0.008)
+                    postKey(36, flags: [], keyDown: false, targetPid: bg.pid, source: src)
+                    Thread.sleep(forTimeInterval: 0.006)
+                    continue
+                }
+                if char == "\t" {
+                    try flushPendingUnits()
+                    postKey(48, flags: [], keyDown: true, targetPid: bg.pid, source: src)
+                    Thread.sleep(forTimeInterval: 0.008)
+                    postKey(48, flags: [], keyDown: false, targetPid: bg.pid, source: src)
+                    Thread.sleep(forTimeInterval: 0.006)
+                    continue
+                }
+                let charUnits = Array(String(char).utf16)
+                if !pendingUnits.isEmpty && pendingUnits.count + charUnits.count > maxChunkUnits {
+                    try flushPendingUnits()
+                }
+                pendingUnits.append(contentsOf: charUnits)
+            }
+            try flushPendingUnits()
 
             return SimpleOKDTO(
                 ok: true,

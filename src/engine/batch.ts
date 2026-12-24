@@ -1148,15 +1148,20 @@ export class HandsEngine {
           });
           await sleep(60);
         }
-        const res = await this.driver.call<{ ok?: boolean; delivery?: string }>("type_text", {
-          text: params.text,
-          method: params.method ?? "auto",
-          clear_first: params.clear_first ?? false,
-          background: true,
-          pid: targetPid,
-          app: targetApp,
-          window_id: targetWindowId,
-        });
+        const typeTimeoutMs = Math.max(20_000, Math.min(120_000, 15_000 + params.text.length * 12));
+        const res = await this.driver.call<{ ok?: boolean; delivery?: string }>(
+          "type_text",
+          {
+            text: params.text,
+            method: params.method ?? "auto",
+            clear_first: params.clear_first ?? false,
+            background: true,
+            pid: targetPid,
+            app: targetApp,
+            window_id: targetWindowId,
+          },
+          typeTimeoutMs
+        );
         this.telemetry.recordEvent({
           tool: "hands_type_text",
           mode: "background",
@@ -1192,11 +1197,16 @@ export class HandsEngine {
       await sleep(60);
     }
 
-    await this.driver.call("type_text", {
-      text: params.text,
-      method: params.method ?? "auto",
-      clear_first: params.clear_first ?? false,
-    });
+    const fgTypeTimeoutMs = Math.max(20_000, Math.min(120_000, 15_000 + params.text.length * 12));
+    await this.driver.call(
+      "type_text",
+      {
+        text: params.text,
+        method: params.method ?? "auto",
+        clear_first: params.clear_first ?? false,
+      },
+      fgTypeTimeoutMs
+    );
 
     this.telemetry.recordEvent({
       tool: "hands_type_text",

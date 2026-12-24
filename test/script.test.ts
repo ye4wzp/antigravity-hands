@@ -713,6 +713,54 @@ describe("HandsScriptRunner (Codex-style persistent JS sandbox)", () => {
       assert.ok(seenWaitApps.length >= 2 && seenWaitApps[1] === "Notes", "waitFor must inherit active app");
       const summary = telemetry.audit.summarize({ hours: 1 });
       assert.equal(summary.anomaly_counts.script_arg_coerced ?? 0, 0);
+
+      // 3. hands.sleep alias + actionable null-target errors on click(null) and type(text, null)
+      const sleepRun = await runner.run({
+        show_hud: false,
+        code: `await hands.sleep(10); return "slept";`,
+      });
+      assert.equal(sleepRun.ok, true, sleepRun.error?.message);
+      assert.equal(sleepRun.value, "slept");
+
+      const nullClick = await runner.run({
+        show_hud: false,
+        code: `const obs = await hands.observe({ app: "Notes", mode: "ax" }); await hands.click(obs.find("NonexistentButton"));`,
+      });
+      assert.equal(nullClick.ok, false);
+      assert.equal(nullClick.error?.code, "element_not_found");
+      assert.match(nullClick.error?.message ?? "", /obs\.find\(\)/);
+
+      let typedUnexpectedly = false;
+      const strictTypeDriver: IDriverClient = {
+        async call<T = unknown>(method: string): Promise<T> {
+          if (method === "type_text") typedUnexpectedly = true;
+          if (method === "ax_snapshot") {
+            return {
+              app: "Notes",
+              pid: 1,
+              window_id: 42,
+              window_title: "Doc",
+              nodes: [],
+              truncated: false,
+            } as T;
+          }
+          return { ok: true } as T;
+        },
+        async close() {},
+      };
+      const strictRunner = new HandsScriptRunner(
+        strictTypeDriver,
+        new HandsEngine(strictTypeDriver, new SnapshotStore(), safety, telemetry),
+        safety,
+        telemetry
+      );
+      const nullType = await strictRunner.run({
+        show_hud: false,
+        code: `const obs = await hands.observe({ app: "Notes", mode: "ax" }); await hands.type("do not type blindly", obs.find("MissingInput"));`,
+      });
+      assert.equal(nullType.ok, false);
+      assert.equal(nullType.error?.code, "element_not_found");
+      assert.equal(typedUnexpectedly, false, "hands.type(text, null) must never blindly type into focused field");
     } finally {
       process.off("unhandledRejection", onUnhandled);
       fs.rmSync(tmpDir, { recursive: true, force: true });

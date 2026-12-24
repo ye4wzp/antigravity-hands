@@ -16,8 +16,8 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -51,7 +51,7 @@ jobs:
     needs: [verify]
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build & ad-hoc sign macOS ARM64 & Intel x64 drivers
         run: |
           cd drivers/macos
@@ -67,7 +67,7 @@ jobs:
           codesign -v --strict ../../artifacts/antigravity-hands-driver-macos-arm64 ../../artifacts/antigravity-hands-driver-macos-x64
           file ../../artifacts/antigravity-hands-driver-macos-arm64 ../../artifacts/antigravity-hands-driver-macos-x64
           printf '{"id":"rel-1","method":"health"}\n' | ../../artifacts/antigravity-hands-driver-macos-arm64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: driver-macos
           path: artifacts/*
@@ -76,8 +76,8 @@ jobs:
     needs: [verify]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       - name: Publish compressed single-file Windows x64 driver
@@ -94,7 +94,7 @@ jobs:
           if (-not $res.ok -or $res.result.driver -ne "windows-dotnet") {
             throw "Windows smoke test failed: $out"
           }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: driver-windows-x64
           path: artifacts/antigravity-hands-driver-windows.exe
@@ -103,14 +103,14 @@ jobs:
     needs: [verify]
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cd drivers/linux && cargo build --release
       - run: |
           mkdir -p artifacts
           cp drivers/linux/target/release/antigravity-hands-driver-linux artifacts/antigravity-hands-driver-linux-x64
           printf '{"id":"rel-1","method":"health"}\n' | artifacts/antigravity-hands-driver-linux-x64
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: driver-linux-x64
           path: artifacts/*
@@ -121,14 +121,14 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
       - name: Generate SHA256SUMS
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: release-assets/*
           prerelease: ${{ contains(github.ref_name, '-') }}

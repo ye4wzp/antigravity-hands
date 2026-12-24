@@ -2,6 +2,11 @@
 
 All notable changes to **Antigravity Hands** are documented here.
 
+## [Unreleased]
+- **~15× Faster macOS Background Long-Text Typing (`Input.swift`, `src/engine/batch.ts`)**: Batched consecutive non-newline/tab UTF-16 runs up to 16 UTF-16 code units per `CGEvent` (preserving surrogate-pair integrity and per-chunk `Esc` checks) during background `CGEventPostToPid` typing and dynamically scaled `type_text` RPC timeouts with payload length, eliminating 20s timeouts on multi-thousand-character pastes/articles.
+- **`hands_script` Null-Target Self-Healing & `hands.sleep` Alias (`src/engine/script.ts`, `SKILL.md`)**: Added `hands.sleep(ms)` as a zero-overhead alias for `hands.wait(ms)`, returned actionable `retryable: true` `element_not_found` diagnostics when `hands.click(obs.find(...))` receives `null`/`undefined`/`{ ref: null }`, and prevented `hands.type(text, null)` from silently typing into whatever element happens to be focused when `obs.find()` misses.
+- **CI Node 24 Actions Upgrade (`.github/workflows/*.yml`)**: Upgraded GitHub Actions to native Node 24 releases (`actions/checkout@v7`, `actions/setup-node@v7`, `actions/setup-dotnet@v6`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `softprops/action-gh-release@v3`) and updated `@types/node`.
+
 ## [0.9.0] - 2026-12-19
 - **Sidecar Security & Lifecycle Hardening (`src/sidecar/server.ts`, `src/sidecar/ui.html`)**:
   - Enforced fail-closed constant-time bearer token auth (`X-Sidecar-Token` or `?token=`) on **all** `/api/*` routes (both `GET` and `POST`), auto-generating a 24-byte `base64url` CSPRNG token when unset and only echoing the token into HTML after authentication.

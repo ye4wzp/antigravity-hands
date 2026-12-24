@@ -1191,5 +1191,44 @@ describe("SnapshotStore & HandsEngine v0.2", () => {
     });
     assert.equal(badBatch.ok, false);
     assert.match(badBatch.steps[0]?.error?.message ?? badBatch.aborted_reason ?? "", /Unknown/i);
+
+    // 7. Long type_text scales driver RPC timeout beyond 20s default
+    let capturedTimeoutMs: number | undefined;
+    const longTypeDriver: IDriverClient = {
+      async call<T = unknown>(
+        method: string,
+        _params?: Record<string, unknown>,
+        timeoutMs?: number
+      ): Promise<T> {
+        if (method === "health") {
+          return {
+            driver: "macos-swift",
+            version: "0.9.0",
+            os: "darwin",
+            arch: "arm64",
+            os_version: "15.8.2",
+            permissions: { accessibility: true, screen_recording: true },
+            capabilities: ["background_pid_input"],
+            emergency_stopped: false,
+          } as T;
+        }
+        if (method === "type_text") {
+          capturedTimeoutMs = timeoutMs;
+          return { ok: true, delivery: "background_pid" } as T;
+        }
+        return { ok: true } as T;
+      },
+      async close() {},
+    };
+    const longEngine = new HandsEngine(longTypeDriver, new SnapshotStore(), new SafetyPolicyEngine());
+    await longEngine.typeText({
+      app: "Dia",
+      window_id: 100,
+      text: "长".repeat(3000),
+    });
+    assert.ok(
+      typeof capturedTimeoutMs === "number" && capturedTimeoutMs >= 45_000,
+      `expected scaled timeout >= 45000ms for 3000 chars, got ${String(capturedTimeoutMs)}`
+    );
   });
 });

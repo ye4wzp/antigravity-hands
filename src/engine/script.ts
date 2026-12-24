@@ -285,6 +285,14 @@ export class HandsScriptRunner {
         }
         return { ...extra, ocr_text: target, ...overrides };
       }
+      if (target === null || target === undefined) {
+        throw new HandsError({
+          code: "element_not_found",
+          message:
+            "Target element not found: hands.click received null/undefined (e.g. obs.find() / obs.findItem() matched nothing on screen). Inspect obs.lines, scroll, or use hands.waitFor() before clicking.",
+          retryable: true,
+        });
+      }
       if (!isPlainObject(target)) {
         throw new HandsError({
           code: "element_not_found",
@@ -307,7 +315,43 @@ export class HandsScriptRunner {
       if (typeof mapped.ocr === "string" && !mapped.ocr_text) {
         mapped.ocr_text = mapped.ocr;
       }
+      if (
+        mapped.ref === null &&
+        !mapped.ocr_text &&
+        !mapped.label &&
+        !mapped.role &&
+        typeof mapped.x !== "number"
+      ) {
+        throw new HandsError({
+          code: "element_not_found",
+          message:
+            "Target element not found: hands.click received { ref: null } (obs.find() / obs.findItem() matched nothing on screen). Inspect obs.lines, scroll, or use hands.waitFor() before clicking.",
+          retryable: true,
+        });
+      }
       return { ...mapped, ...overrides };
+    };
+
+    const waitMsImpl = async (ms: number): Promise<void> => {
+      const clamped = typeof ms === "number" && Number.isFinite(ms) ? Math.min(30_000, Math.max(0, ms)) : 0;
+      await guardOp(`wait(${clamped}ms)`, false);
+      if (clamped <= 0) return;
+      await new Promise<void>((resolve) => {
+        if (abortController.signal.aborted) {
+          resolve();
+          return;
+        }
+        const onAbort = () => {
+          clearTimeout(t);
+          resolve();
+        };
+        const t = setTimeout(() => {
+          abortController.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, clamped);
+        abortController.signal.addEventListener("abort", onAbort, { once: true });
+      });
+      assertNotTimedOut();
     };
 
     const handsApi = {
@@ -572,10 +616,26 @@ export class HandsScriptRunner {
       },
 
       type: async (
-        textOrOpts: string | Record<string, unknown>,
-        target?: string | Record<string, unknown>,
+        textOrOpts: string | Record<string, unknown> | null,
+        target?: string | Record<string, unknown> | null,
         extraOpts?: Record<string, unknown>
       ) => {
+        if (textOrOpts === null && typeof target === "string") {
+          throw new HandsError({
+            code: "element_not_found",
+            message:
+              "Target element not found: hands.type received null target (obs.find() / obs.findItem() matched nothing on screen). Inspect obs.lines, scroll, or use hands.waitFor() first.",
+            retryable: true,
+          });
+        }
+        if (typeof textOrOpts === "string" && target === null) {
+          throw new HandsError({
+            code: "element_not_found",
+            message:
+              "Target element not found: hands.type received null target (obs.find() / obs.findItem() matched nothing on screen). Inspect obs.lines, scroll, or use hands.waitFor() first.",
+            retryable: true,
+          });
+        }
         let text: unknown;
         let extra: Record<string, unknown>;
         const tailOpts = isPlainObject(extraOpts) ? extraOpts : {};
@@ -584,6 +644,14 @@ export class HandsScriptRunner {
           text = target;
           extra = { ...tailOpts, ...extractObserveItemTarget(textOrOpts) };
         } else if (isPlainObject(textOrOpts)) {
+          if (target === null) {
+            throw new HandsError({
+              code: "element_not_found",
+              message:
+                "Target element not found: hands.type received null target (obs.find() / obs.findItem() matched nothing on screen).",
+              retryable: true,
+            });
+          }
           // Documented official object-form overload — no script_arg_coerced warning noise
           const targetObj =
             typeof target === "string"
@@ -614,6 +682,14 @@ export class HandsScriptRunner {
                 : isPlainObject(target)
                   ? { ...target, ...tailOpts }
                   : { ...tailOpts };
+        }
+        if ("ref" in extra && extra.ref === null && !extra.label && !extra.role) {
+          throw new HandsError({
+            code: "element_not_found",
+            message:
+              "Target element not found: hands.type received { ref: null } (obs.find() / obs.findItem() matched nothing on screen).",
+            retryable: true,
+          });
         }
         if (typeof text !== "string") {
           throw new HandsError({
@@ -1031,27 +1107,8 @@ export class HandsScriptRunner {
         });
       },
 
-      wait: async (ms: number) => {
-        const clamped = typeof ms === "number" && Number.isFinite(ms) ? Math.min(30_000, Math.max(0, ms)) : 0;
-        await guardOp(`wait(${clamped}ms)`, false);
-        if (clamped <= 0) return;
-        await new Promise<void>((resolve) => {
-          if (abortController.signal.aborted) {
-            resolve();
-            return;
-          }
-          const onAbort = () => {
-            clearTimeout(t);
-            resolve();
-          };
-          const t = setTimeout(() => {
-            abortController.signal.removeEventListener("abort", onAbort);
-            resolve();
-          }, clamped);
-          abortController.signal.addEventListener("abort", onAbort, { once: true });
-        });
-        assertNotTimedOut();
-      },
+      wait: async (ms: number) => waitMsImpl(ms),
+      sleep: async (ms: number) => waitMsImpl(ms),
 
       waitFor: async (
         optsOrText:
